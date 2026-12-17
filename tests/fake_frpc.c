@@ -2,7 +2,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+
+static void write_ts(FILE *log) {
+    time_t now = time(NULL);
+    struct tm *tmv = localtime(&now);
+    char buf[32];
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", tmv);
+    fprintf(log, "%s.000 ", buf);
+}
 
 int main(int argc, char **argv) {
     const char *config = NULL;
@@ -51,10 +60,13 @@ int main(int argc, char **argv) {
         FILE *log = fopen(log_path, "a");
         if (log) {
             if (immediate_fail) {
-                fprintf(log, "2026-12-17 12:00:00.000 [E] login to server failed: test error\n");
+                write_ts(log);
+                fprintf(log, "[E] login to server failed: test error\n");
             } else {
-                fprintf(log, "2026-12-17 12:00:00.000 [I] login to server success, get run id [test]\n");
-                fprintf(log, "2026-12-17 12:00:00.010 [I] [%s] start proxy success\n", proxy_name);
+                write_ts(log);
+                fprintf(log, "[I] login to server success, get run id [test]\n");
+                write_ts(log);
+                fprintf(log, "[I] [%s] start proxy success\n", proxy_name);
             }
             fflush(log);
             fclose(log);

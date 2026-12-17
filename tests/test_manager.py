@@ -545,6 +545,36 @@ class FrpManagerTests(unittest.TestCase):
         limiter.success("1.2.3.4")
         self.assertEqual(limiter.retry_after("1.2.3.4"), 0)
 
+    def test_analyze_log_stale_error_recovery(self):
+        import datetime as _dt
+        mgr = self.new_manager()
+        now = _dt.datetime.now()
+        fmt = "%Y-%m-%d %H:%M:%S.%f"
+        old = (now - _dt.timedelta(minutes=5)).strftime(fmt)[:-3]
+        recent = (now - _dt.timedelta(seconds=5)).strftime(fmt)[:-3]
+        log = self.base / "analyze.log"
+        log.write_text(
+            old + " [I] [proxy] start proxy success\n" + old + " [E] connect to local service error: refused\n",
+            encoding="utf-8",
+        )
+        info = mgr.analyze_log(log, [])
+        self.assertEqual(info["log_state"], "online")
+        self.assertTrue(info["error_recovered"])
+        log.write_text(
+            old + " [I] [proxy] start proxy success\n" + recent + " [E] connect to local service error: refused\n",
+            encoding="utf-8",
+        )
+        info2 = mgr.analyze_log(log, [])
+        self.assertEqual(info2["log_state"], "error")
+        self.assertFalse(info2["error_recovered"])
+        log.write_text(
+            recent + " [E] connect to local service error: refused\n" + recent + " [I] start proxy success\n",
+            encoding="utf-8",
+        )
+        info3 = mgr.analyze_log(log, [])
+        self.assertEqual(info3["log_state"], "online")
+        self.assertFalse(info3["error_recovered"])
+
     def test_http_api_integration(self):
         frp_dir = make_legacy_frp_dir(self.base)
         if self.fake_frpc is not None and os.name != "nt":

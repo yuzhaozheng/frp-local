@@ -53,6 +53,8 @@ ACCESS_KEY_MIN_LENGTH = 6
 ACCESS_KEY_MAX_LENGTH = 128
 LOGIN_MAX_FAILURES = 8
 LOGIN_FAILURE_WINDOW = 300
+# frpc 日志里的连接错误只有在最近这段时间内才算“当前异常”，超过后视为历史错误已恢复
+LOG_ERROR_FRESH_SECONDS = 60
 
 try:  # Python 3.11+
     import tomllib as _tomllib  # type: ignore
@@ -591,6 +593,49 @@ def _tail_text(path: Path, max_bytes: int = 65536) -> str:
         return ""
 
 
+_LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.(\d+))?")
+
+
+def _parse_log_timestamp(line: str) -> Optional[float]:
+    """解析 frpc / Go 日志行首的时间戳（本机时区），失败返回 None。"""
+    match = _LOG_TS_RE.match((line or "").strip())
+    if not match:
+        return None
+    try:
+        ts = _dt.datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S").timestamp()
+        if match.group(2):
+            ts += float("0." + match.group(2)[:6])
+        return ts
+    except Exception:
+        return None
+
+
+def _atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """原子写文件：临时文件名唯一，Windows 下遇到文件占用时短暂重试。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp")
+    last_exc: Optional[BaseException] = None
+    try:
+        tmp.write_text(text, encoding=encoding)
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                if attempt < 5:
+                    time.sleep(0.12 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+
+
 # ---------------------------------------------------------------------------
 # 访问控制：访问密钥、会话、登录限速
 # ---------------------------------------------------------------------------
@@ -663,9 +708,7 @@ class AccessKeyStore:
             "hash": self._derive(key, salt, iterations),
             "updated_at": now_iso(),
         }
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.path)
+        _atomic_write_text(self.path, json.dumps(record, ensure_ascii=False, indent=2))
         self.record = record
 
     def verify(self, key: str) -> bool:
@@ -827,10 +870,15 @@ class Manager:
     # ---------------------- 配置持久化 ----------------------
 
     def _load_config(self, frp_dir_override: Optional[str] = None) -> Dict[str, Any]:
-        cfg: Dict[str, Any]
-        if self.config_path.exists():
+        cfg: Dict[str, Any] = {}
+        existed = self.config_path.exists()
+        loaded_ok = False
+        if existed:
             try:
                 cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+                loaded_ok = isinstance(cfg, dict)
+                if not loaded_ok:
+                    cfg = {}
             except Exception as exc:
                 backup = self.config_path.with_suffix(f".broken-{int(time.time())}.json")
                 try:
@@ -839,8 +887,6 @@ class Manager:
                     pass
                 log_line(f"config.json 读取失败，已备份为 {backup}: {exc}")
                 cfg = {}
-        else:
-            cfg = {}
 
         settings = default_settings()
         settings.update(cfg.get("settings") or {})
@@ -848,16 +894,20 @@ class Manager:
             settings["frp_dir"] = frp_dir_override
         tunnels = [normalize_tunnel(t) for t in (cfg.get("tunnels") or [])]
 
-        if not self.config_path.exists():
-            # 首次启动：从既有 frpc*.toml 导入隧道与认证配置
+        need_write = False
+        if not existed or not loaded_ok:
+            # 首次启动或配置损坏：从既有 frpc*.toml 导入隧道与认证配置
             imported_settings, imported_tunnels = self._import_legacy(settings)
             settings = imported_settings
             tunnels = imported_tunnels
             log_line(f"首次启动：从 {settings.get('frp_dir')} 导入 {len(tunnels)} 条隧道")
+            need_write = True
 
         cfg = {"version": 1, "settings": settings, "tunnels": tunnels}
         self._cfg = cfg
-        self._write_config_file(cfg)
+        # 已存在的有效配置不在启动时重写，避免两个启动请求同时写 config.json 时在 Windows 上互相占用
+        if need_write:
+            self._write_config_file(cfg)
         return cfg
 
     def _import_legacy(self, settings: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
@@ -918,9 +968,7 @@ class Manager:
 
     def _write_config_file(self, cfg: Dict[str, Any]) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.config_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.config_path)
+        _atomic_write_text(self.config_path, json.dumps(cfg, ensure_ascii=False, indent=2))
 
     def save(self) -> None:
         with self.lock:
@@ -974,9 +1022,7 @@ class Manager:
         path = self.tunnel_config_path(tunnel)
         path.parent.mkdir(parents=True, exist_ok=True)
         content = self.render_frpc_config(tunnel)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(content, encoding="utf-8")
-        os.replace(tmp, path)
+        _atomic_write_text(path, content)
         return path
 
     def frpc_exe(self) -> Path:
@@ -1567,8 +1613,10 @@ class Manager:
         text = _tail_text(log_path)
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         if not lines:
-            return {"log_state": "unknown", "last_log": "", "last_error": "", "log_path": str(log_path)}
-        tail = lines[-30:]
+            return {"log_state": "unknown", "last_log": "", "last_error": "", "error_recovered": False,
+                    "log_error_ttl_seconds": LOG_ERROR_FRESH_SECONDS, "log_path": str(log_path)}
+        tail = lines[-80:]
+        has_success = any("start proxy success" in ln.lower() for ln in lines)
         last_success_idx = -1
         last_error_idx = -1
         last_error = ""
@@ -1579,15 +1627,29 @@ class Manager:
             if "[e]" in lowered or "error" in lowered or "failed" in lowered:
                 last_error_idx = idx
                 last_error = line
+        error_recovered = False
         if last_error_idx > last_success_idx:
-            state = "error"
+            error_ts = _parse_log_timestamp(last_error)
+            # 只看最近 LOG_ERROR_FRESH_SECONDS 内的错误；更早的视为历史错误（例如面板重启期间的一次性连接拒绝）
+            if error_ts is not None and (time.time() - error_ts) > LOG_ERROR_FRESH_SECONDS:
+                error_recovered = True
+                state = "online" if has_success else "unknown"
+            else:
+                state = "error"
         elif any("start proxy success" in ln.lower() for ln in tail):
             state = "online"
         elif any("try to connect to server" in ln.lower() for ln in tail):
             state = "connecting"
         else:
             state = "unknown"
-        return {"log_state": state, "last_log": lines[-1][:240], "last_error": last_error[:240], "log_path": str(log_path)}
+        return {
+            "log_state": state,
+            "last_log": lines[-1][:240],
+            "last_error": last_error[:240],
+            "error_recovered": error_recovered,
+            "log_error_ttl_seconds": LOG_ERROR_FRESH_SECONDS,
+            "log_path": str(log_path),
+        }
 
     def tunnel_status(self, tunnel: Dict[str, Any], all_procs: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         procs = self.processes_for_tunnel(tunnel, all_procs)

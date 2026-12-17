@@ -97,7 +97,7 @@ frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
   - 进程：PID、是否运行、是否「已接管旧进程」；
   - 本机服务：TCP 连接 `localIP:localPort`（超时 0.6 秒）；
   - 公网入口：TCP 直接连接 `public_host:remotePort`（超时 1 秒）；HTTP 连接 `public_host:vhost 端口` 并携带 `Host: 自定义域名` 发 `GET /`（超时 1.6 秒），显示状态码和耗时；UDP 显示「无法主动探测」；
-  - 日志：读取末尾 30 行，识别 `start proxy success` / `login to server success` / `login to server failed` 等，异常时行内显示「日志异常」。
+  - 日志：读取末尾 80 行，识别 `start proxy success` / `login to server success` / `login to server failed` 等；只有最近 60 秒内的错误才标记为「日志异常」，更早的错误视为历史错误已恢复，避免面板重启等一次性连接失败长期挂着异常标签。
 - **自动刷新**：本机状态每 5 秒；服务器状态每 15 秒（后端缓存 12 秒）。未登录时不会轮询。
 - **日志弹窗**：每 2.5 秒刷新，可选最近 100/200/500 行；接管旧进程时读取旧配置 `log.to` 指向的日志，重启后读取 `data/logs/<id>.log`。
 
@@ -215,7 +215,7 @@ frp-manager/
 │  ├─ logs/<id>.log           # 每条隧道的 frpc 日志
 │  └─ manager.log             # 面板自身日志
 ├─ tests/
-│  ├─ test_manager.py         # 12 个单元 / API 集成测试（含访问控制）
+│  ├─ test_manager.py         # 13 个单元 / API 集成测试（含访问控制）
 │  └─ fake_frpc.c             # 测试用假 frpc（Linux 下用 gcc 编译）
 ├─ .gitignore
 └─ README.md
@@ -260,6 +260,9 @@ python frp_manager.py [--port 18765] [--host 127.0.0.1] [--frp-dir <frpc.exe 所
 **登录提示「访问密钥错误次数过多」？**
 同一来源 5 分钟内输错 8 次会临时锁定；等待提示的秒数后再试，或重启面板立即解除。
 
+**隧道行一直显示「日志异常」？**
+面板只把最近 60 秒内的连接错误当作当前异常（例如 `connect to local service ... refused`）；更早的错误即使日志里还在，也会在 60 秒后自动视为历史错误恢复。若 60 秒后仍显示异常，说明 frpc 仍在持续报错，可点日志查看具体原因。
+
 **公网探测显示超时 / HTTP 超时，但进程在运行？**
 HTTP 探测超时 1.6 秒、TCP 探测超时 1 秒。上游服务响应慢时会被标成超时，不代表隧道断开；可看日志是否有 `start proxy success`，或直接打开公网链接验证。
 
@@ -284,4 +287,4 @@ HTTP 探测超时 1.6 秒、TCP 探测超时 1 秒。上游服务响应慢时会
 python -m unittest discover -s tests -v
 ```
 
-共 12 个测试，在 Linux 沙箱中用 `gcc` 编译 `tests/fake_frpc.c` 作为假 frpc，覆盖：TOML 容错解析、既有配置导入、设置脱敏、CRUD 校验、进程启停/重启、日志分析、旧进程接管、未纳管进程检测、开机自启 VBS、设置更新（token 保持、密码加密解密）、访问密钥存储与登录限速、无凭据服务器状态，以及带登录/登出/改密钥/跨站校验的 HTTP API 全流程。
+共 13 个测试，在 Linux 沙箱中用 `gcc` 编译 `tests/fake_frpc.c` 作为假 frpc，覆盖：TOML 容错解析、既有配置导入、设置脱敏、CRUD 校验、进程启停/重启、日志分析、旧进程接管、未纳管进程检测、开机自启 VBS、设置更新（token 保持、密码加密解密）、访问密钥存储与登录限速、无凭据服务器状态，以及带登录/登出/改密钥/跨站校验的 HTTP API 全流程。
