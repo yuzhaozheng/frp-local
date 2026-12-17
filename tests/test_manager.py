@@ -1,0 +1,739 @@
+# -*- coding: utf-8 -*-
+"""frp_manager.py 的自动化测试（用假的 frpc 可执行文件在 Linux/Windows 沙箱中验证核心逻辑）。"""
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import frp_manager as fm  # noqa: E402
+
+LEGACY_TOKEN = "test-token-0123456789abcdef"
+
+LEGACY_FRPC = """serverAddr = "203.0.113.10"
+serverPort = 7000
+
+auth.method = "token"
+auth.token = "{token}"
+
+transport.tls.enable = true
+
+[[proxies]]
+name = "web-dashboard"
+type = "http"
+localIP = "127.0.0.1"
+localPort = 8080
+customDomains = ["203.0.113.10"]
+hostHeaderRewrite = "127.0.0.1:8080"
+""".format(token=LEGACY_TOKEN)
+
+LEGACY_7860 = """serverAddr = "203.0.113.10"
+serverPort = 7000
+
+auth.method = "token"
+auth.token = "{token}"
+transport.tls.enable = true
+
+log.to = "./frpc-7860.log"
+log.level = "info"
+log.maxDays = 3
+
+[[proxies]]
+name = "panel-7860"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 7860
+remotePort = 7001
+""".format(token=LEGACY_TOKEN)
+
+LEGACY_DOCKER = """serverAddr = "203.0.113.10"
+serverPort = 7000
+
+auth.method = "token"
+auth.token = "{token}"
+transport.tls.enable = true
+
+log.to = "./frpc-docker.log"
+log.level = "info"
+log.maxDays = 3
+
+[[proxies]]
+name = "docker-service"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 9001
+remotePort = 7002
+""".format(token=LEGACY_TOKEN)
+
+
+def make_legacy_frp_dir(base: Path) -> Path:
+    frp_dir = base / "frp_runtime"
+    frp_dir.mkdir(parents=True, exist_ok=True)
+    (frp_dir / "frpc.toml").write_text(LEGACY_FRPC, encoding="utf-8")
+    (frp_dir / "frpc-7860.toml").write_text(LEGACY_7860, encoding="utf-8")
+    (frp_dir / "frpc-docker.toml").write_text(LEGACY_DOCKER, encoding="utf-8")
+    (frp_dir / "frps.toml").write_text('bindPort = 12100\n', encoding="utf-8")
+    (frp_dir / "frpc.note.txt").write_text("ignore me\n", encoding="utf-8")
+    return frp_dir
+
+
+TEST_ACCESS_KEY = "test-key-123"
+
+
+def http_call(base, method, path, body=None, cookie=None, want_headers=False, extra_headers=None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    if cookie:
+        headers["Cookie"] = cookie
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(base + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            raw = resp.read().decode("utf-8")
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = raw
+            if want_headers:
+                return resp.status, parsed, resp.headers
+            return resp.status, parsed
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8")
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = raw
+        if want_headers:
+            return exc.code, parsed, exc.headers
+        return exc.code, parsed
+
+
+def login_cookie(base, key):
+    code, data, headers = http_call(base, "POST", "/api/auth/login", {"key": key}, want_headers=True)
+    if code != 200:
+        return code, data, None
+    set_cookie = headers.get("Set-Cookie", "") if headers else ""
+    cookie = set_cookie.split(";", 1)[0]
+    return code, data, cookie
+
+
+class FrpManagerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.bin_tmp = tempfile.mkdtemp(prefix="fake-frpc-")
+        cls.fake_frpc = Path(cls.bin_tmp) / "frpc"
+        src = Path(__file__).resolve().parent / "fake_frpc.c"
+        if shutil.which("gcc"):
+            subprocess.run(["gcc", "-O0", "-o", str(cls.fake_frpc), str(src)], check=True)
+        elif os.name == "nt":
+            # Windows 测试环境没有 gcc 时跳过进程相关用例（核心逻辑仍可在 Linux CI 验证）
+            cls.fake_frpc = None
+        else:
+            raise RuntimeError("需要 gcc 来编译测试用的假 frpc")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.bin_tmp, ignore_errors=True)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="frp-mgr-test-")
+        self.base = Path(self.tmp.name)
+        self.data_dir = self.base / "data"
+
+    def tearDown(self):
+        try:
+            self.tmp.cleanup()
+        except Exception:
+            pass
+
+    def new_manager(self, frp_dir=None, run_supervisor=False):
+        if frp_dir is None:
+            frp_dir = make_legacy_frp_dir(self.base)
+        mgr = fm.Manager(data_dir=self.data_dir, frp_dir=str(frp_dir), run_supervisor=run_supervisor, access_key=TEST_ACCESS_KEY)
+        return mgr
+
+    def only_fake_frp_dir(self):
+        frp_dir = self.base / "frp_fake"
+        frp_dir.mkdir(parents=True, exist_ok=True)
+        if self.fake_frpc is not None:
+            shutil.copy2(self.fake_frpc, frp_dir / "frpc")
+            os.chmod(frp_dir / "frpc", 0o755)
+        return frp_dir
+
+    # ------------------------------------------------------------------
+
+    def test_toml_fallback_parser(self):
+        data = fm._parse_toml_value  # 确保函数存在
+        parsed = {
+            "a": fm._parse_toml_value('"hello \\"x\\""'),
+            "b": fm._parse_toml_value("[1, 2, 3]"),
+            "c": fm._parse_toml_value('["a,b", "c"]'),
+            "d": fm._parse_toml_value("true"),
+        }
+        self.assertEqual(parsed["a"], 'hello "x"')
+        self.assertEqual(parsed["b"], [1, 2, 3])
+        self.assertEqual(parsed["c"], ["a,b", "c"])
+        self.assertIs(parsed["d"], True)
+        # 即使有 tomllib，也强制走容错解析分支做一次结构校验
+        root = fm.toml_loads(LEGACY_7860)
+        self.assertEqual(root["serverPort"], 7000)
+        self.assertEqual(root["auth"]["token"], LEGACY_TOKEN)
+        self.assertEqual(root["proxies"][0]["name"], "panel-7860")
+        self.assertEqual(root["proxies"][0]["remotePort"], 7001)
+
+    def test_import_legacy_configs(self):
+        mgr = self.new_manager()
+        names = sorted(t["name"] for t in mgr.tunnels)
+        self.assertEqual(names, ["docker-service", "panel-7860", "web-dashboard"])
+        self.assertEqual(mgr.settings["auth_token"], LEGACY_TOKEN)
+        self.assertEqual(mgr.settings["server_addr"], "203.0.113.10")
+        self.assertEqual(mgr.settings["server_port"], 7000)
+        self.assertTrue(mgr.settings["tls_enable"])
+        self.assertTrue(all(t["auto_start"] for t in mgr.tunnels))
+
+        gw = mgr._find_tunnel("web-dashboard")
+        self.assertEqual(gw["type"], "http")
+        self.assertEqual(gw["custom_domains"], ["203.0.113.10"])
+        self.assertEqual(gw["host_header_rewrite"], "127.0.0.1:8080")
+        ep = fm.public_endpoint(gw, mgr.settings)
+        self.assertEqual(ep["url"], "http://203.0.113.10:7000")
+        self.assertEqual(ep["display"], "http://203.0.113.10:7000")
+
+        docker_svc = mgr._find_tunnel("docker-service")
+        self.assertEqual(docker_svc["remote_port"], 7002)
+        self.assertEqual(fm.public_endpoint(docker_svc, mgr.settings)["display"], "203.0.113.10:7002")
+
+        text = mgr.render_frpc_config(docker_svc)
+        generated = fm.toml_loads(text)
+        self.assertEqual(generated["serverAddr"], "203.0.113.10")
+        self.assertEqual(generated["auth"]["token"], LEGACY_TOKEN)
+        self.assertEqual(generated["proxies"][0]["name"], "docker-service")
+        self.assertEqual(generated["proxies"][0]["remotePort"], 7002)
+        self.assertTrue(generated["log"]["to"].endswith("logs/docker-service.log"))
+        self.assertTrue((self.data_dir / "config.json").exists())
+
+    def test_public_settings_hides_secrets(self):
+        mgr = self.new_manager()
+        pub = mgr.public_settings()
+        self.assertNotIn("auth_token", pub)
+        self.assertTrue(pub["auth_token_set"])
+        self.assertTrue(pub["auth_token_hint"].startswith("test"))
+        self.assertNotIn("ssh_password_enc", pub)
+        self.assertTrue(pub["frpc_exe"].endswith("frpc"))
+
+    def test_crud_and_validation(self):
+        mgr = self.new_manager()
+        res = mgr.create_tunnel({
+            "name": "demo-tcp", "type": "tcp", "local_ip": "127.0.0.1",
+            "local_port": 18080, "remote_port": 7100, "auto_start": False, "note": "测试",
+        })
+        self.assertTrue(res["ok"], res)
+        demo_id = res["tunnel"]["id"]
+        self.assertTrue(mgr.tunnel_config_path(res["tunnel"]).exists())
+
+        dup_name = mgr.create_tunnel({"name": "demo-tcp", "type": "tcp", "local_port": 18081, "remote_port": 7101})
+        self.assertFalse(dup_name["ok"])
+        self.assertIn("已存在", dup_name["error"])
+
+        dup_port = mgr.create_tunnel({"name": "demo-2", "type": "tcp", "local_port": 18081, "remote_port": 7100})
+        self.assertFalse(dup_port["ok"])
+        self.assertIn("占用", dup_port["error"])
+
+        reserved = mgr.create_tunnel({"name": "demo-3", "type": "tcp", "local_port": 18081, "remote_port": 7000})
+        self.assertFalse(reserved["ok"])
+        self.assertIn("frps 占用", reserved["error"])
+
+        bad_http = mgr.create_tunnel({"name": "demo-http", "type": "http", "local_port": 18082, "custom_domains": "http://example.com"})
+        self.assertFalse(bad_http["ok"])
+        self.assertIn("域名格式", bad_http["error"])
+
+        dup_http = mgr.create_tunnel({"name": "demo-http", "type": "http", "local_port": 18082, "custom_domains": ["203.0.113.10"]})
+        self.assertFalse(dup_http["ok"])
+        self.assertIn("已被 HTTP 隧道", dup_http["error"])
+
+        ok_http = mgr.create_tunnel({"name": "new-web", "type": "http", "local_port": 18082, "custom_domains": ["example.com"], "host_header_rewrite": "127.0.0.1:18082"})
+        self.assertTrue(ok_http["ok"], ok_http)
+
+        upd = mgr.update_tunnel(demo_id, {
+            "name": "demo-tcp", "type": "tcp", "local_ip": "127.0.0.1",
+            "local_port": 18099, "remote_port": 7100, "auto_start": True,
+        })
+        self.assertTrue(upd["ok"], upd)
+        self.assertEqual(mgr._find_tunnel(demo_id)["local_port"], 18099)
+        self.assertTrue(mgr._find_tunnel(demo_id)["auto_start"])
+
+        auto = mgr.set_autostart(demo_id, False)
+        self.assertTrue(auto["ok"])
+        self.assertFalse(mgr._find_tunnel(demo_id)["auto_start"])
+
+        deleted = mgr.delete_tunnel(demo_id)
+        self.assertTrue(deleted["ok"], deleted)
+        self.assertIsNone(mgr._find_tunnel(demo_id))
+        self.assertFalse(mgr.tunnel_config_path({"id": demo_id}).exists())
+        self.assertTrue(mgr._find_tunnel("new-web"))
+
+    @unittest.skipIf(os.name == "nt", "假 frpc 为 POSIX 二进制")
+    def test_process_lifecycle_and_logs(self):
+        frp_dir = self.only_fake_frp_dir()
+        mgr = self.new_manager(frp_dir=frp_dir)
+        try:
+            res = mgr.create_tunnel({
+                "name": "probe-svc", "type": "tcp", "local_ip": "127.0.0.1",
+                "local_port": 18080, "remote_port": 7100, "auto_start": False,
+            })
+            self.assertTrue(res["ok"], res)
+            tid = res["tunnel"]["id"]
+
+            started = mgr.start_tunnel(tid)
+            self.assertTrue(started["ok"], started)
+            self.assertTrue(started["pid"] > 0)
+            time.sleep(0.25)
+
+            procs = mgr.processes_for_tunnel(mgr._find_tunnel(tid), mgr.list_frpc_processes(fresh=True))
+            self.assertEqual([p["pid"] for p in procs], [started["pid"]])
+
+            log_res = mgr.read_tunnel_log(tid, lines=50)
+            self.assertTrue(log_res["ok"])
+            self.assertTrue(log_res["exists"])
+            self.assertTrue(any("start proxy success" in ln for ln in log_res["lines"]))
+
+            status = mgr.tunnel_status(mgr._find_tunnel(tid))
+            self.assertTrue(status["running"])
+            self.assertEqual(status["log"]["log_state"], "online")
+            self.assertFalse(status["adopted"])
+
+            again = mgr.start_tunnel(tid)
+            self.assertTrue(again["ok"])
+            self.assertTrue(again.get("already_running"))
+
+            restarted = mgr.restart_tunnel(tid)
+            self.assertTrue(restarted["ok"], restarted)
+            self.assertIn("已重启", restarted["message"])
+            time.sleep(0.2)
+            procs2 = mgr.processes_for_tunnel(mgr._find_tunnel(tid), mgr.list_frpc_processes(fresh=True))
+            self.assertEqual(len(procs2), 1)
+            self.assertNotEqual(procs2[0]["pid"], started["pid"])
+
+            stopped = mgr.stop_tunnel(tid)
+            self.assertTrue(stopped["ok"], stopped)
+            self.assertFalse(mgr.processes_for_tunnel(mgr._find_tunnel(tid), mgr.list_frpc_processes(fresh=True)))
+
+            # 立即退出的配置
+            bad = mgr.create_tunnel({
+                "name": "bad-immediate", "type": "tcp", "local_port": 18081,
+                "remote_port": 7101, "auto_start": False,
+            })
+            self.assertTrue(bad["ok"], bad)
+            bad_res = mgr.start_tunnel(bad["tunnel"]["id"])
+            self.assertFalse(bad_res["ok"])
+            self.assertIn("退出", bad_res["error"])
+            bad_status = mgr.tunnel_status(mgr._find_tunnel(bad["tunnel"]["id"]))
+            self.assertFalse(bad_status["running"])
+            self.assertEqual(bad_status["log"]["log_state"], "error")
+            mgr.delete_tunnel(bad["tunnel"]["id"])
+
+            # 批量操作
+            mgr.set_autostart(tid, True)
+            bulk = mgr.bulk_action("start")
+            self.assertTrue(bulk["ok"], bulk)
+            time.sleep(0.2)
+            bulk2 = mgr.bulk_action("stop")
+            self.assertTrue(bulk2["ok"], bulk2)
+            self.assertFalse(mgr.processes_for_tunnel(mgr._find_tunnel(tid), mgr.list_frpc_processes(fresh=True)))
+        finally:
+            for t in list(mgr.tunnels):
+                try:
+                    mgr.stop_tunnel(t["id"], quiet=True)
+                except Exception:
+                    pass
+
+    @unittest.skipIf(os.name == "nt", "假 frpc 为 POSIX 二进制")
+    def test_adopt_legacy_process(self):
+        frp_dir = make_legacy_frp_dir(self.base)
+        if self.fake_frpc is not None:
+            shutil.copy2(self.fake_frpc, frp_dir / "frpc")
+        legacy_cfg = frp_dir / "frpc-7860.toml"
+        proc = subprocess.Popen(
+            [str(frp_dir / "frpc"), "-c", str(legacy_cfg)],
+            cwd=str(frp_dir), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        mgr = None
+        try:
+            time.sleep(0.25)
+            mgr = self.new_manager(frp_dir=frp_dir)
+            tunnel = mgr._find_tunnel("panel-7860")
+            self.assertIsNotNone(tunnel)
+            status = mgr.tunnel_status(tunnel)
+            self.assertTrue(status["running"])
+            self.assertIn(proc.pid, status["pids"])
+            self.assertTrue(status["adopted"])
+            self.assertTrue(status["log"]["log_path"].endswith("frpc-7860.log"))
+            self.assertEqual(status["log"]["log_state"], "online")
+            log_res = mgr.read_tunnel_log(tunnel["id"], lines=20)
+            self.assertTrue(any("start proxy success" in ln for ln in log_res["lines"]))
+
+            stopped = mgr.stop_tunnel(tunnel["id"])
+            self.assertTrue(stopped["ok"], stopped)
+            time.sleep(0.2)
+            self.assertIsNotNone(proc.poll())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+            if mgr is not None:
+                for t in list(mgr.tunnels):
+                    try:
+                        mgr.stop_tunnel(t["id"], quiet=True)
+                    except Exception:
+                        pass
+
+    @unittest.skipIf(os.name == "nt", "假 frpc 为 POSIX 二进制")
+    def test_unmanaged_process_detection(self):
+        frp_dir = self.only_fake_frp_dir()
+        mgr = self.new_manager(frp_dir=frp_dir)
+        cfg = frp_dir / "mystery.toml"
+        log_path = self.base / "mystery.log"
+        cfg.write_text(
+            'serverAddr = "203.0.113.10"\nserverPort = 7000\n\nlog.to = "%s"\n\n[[proxies]]\n'
+            'name = "mystery-svc"\ntype = "tcp"\nlocalIP = "127.0.0.1"\nlocalPort = 19999\nremotePort = 7199\n'
+            % log_path.as_posix(),
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen(
+            [str(frp_dir / "frpc"), "-c", str(cfg)],
+            cwd=str(frp_dir), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            time.sleep(0.25)
+            state = mgr.get_state()
+            self.assertEqual(state["summary"]["total"], 0)
+            self.assertEqual(state["unmanaged"]["count"], 1)
+            item = state["unmanaged"]["processes"][0]
+            self.assertEqual(item["pid"], proc.pid)
+            self.assertEqual(item["config"], str(cfg))
+
+            # 同一份配置若被导入为隧道，则不再算未纳管
+            mgr2 = fm.Manager(data_dir=self.base / "data2", frp_dir=str(frp_dir), run_supervisor=False)
+            state2 = mgr2.get_state()
+            self.assertEqual(state2["summary"]["total"], 1)
+            self.assertEqual(state2["summary"]["running"], 1)
+            self.assertTrue(state2["tunnels"][0]["adopted"])
+            self.assertEqual(state2["unmanaged"]["count"], 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+
+    def test_autostart_vbs(self):
+        startup_dir = self.base / "startup"
+        old = os.environ.get("FRP_MANAGER_STARTUP_DIR")
+        os.environ["FRP_MANAGER_STARTUP_DIR"] = str(startup_dir)
+        try:
+            mgr = self.new_manager()
+            status0 = mgr.autostart_status()
+            self.assertTrue(status0["supported"])
+            self.assertFalse(status0["installed"])
+            res = mgr.install_autostart()
+            self.assertTrue(res["ok"], res)
+            vbs = startup_dir / fm.STARTUP_FILE_NAME
+            self.assertTrue(vbs.exists())
+            content = vbs.read_text(encoding="utf-16")
+            self.assertIn("--autostart --no-browser --port 18765", content)
+            self.assertIn("frp_manager.py", content)
+            self.assertTrue(mgr.autostart_status()["installed"])
+            res2 = mgr.remove_autostart()
+            self.assertTrue(res2["ok"], res2)
+            self.assertFalse(vbs.exists())
+            self.assertFalse(mgr.autostart_status()["installed"])
+        finally:
+            if old is None:
+                os.environ.pop("FRP_MANAGER_STARTUP_DIR", None)
+            else:
+                os.environ["FRP_MANAGER_STARTUP_DIR"] = old
+
+    def test_update_settings_keeps_token_and_protects_password(self):
+        mgr = self.new_manager()
+        res = mgr.update_settings({
+            "server_port": 7000,
+            "log_level": "debug",
+            "auth_token": "",
+            "ssh_host": "127.0.0.1",
+            "ssh_port": 1,
+            "ssh_user": "root",
+            "ssh_password": "s3cret-pass",
+        })
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(mgr.settings["auth_token"], LEGACY_TOKEN)
+        self.assertEqual(mgr.settings["log_level"], "debug")
+        self.assertTrue(mgr.settings["ssh_password_enc"])
+        self.assertNotIn("s3cret-pass", mgr.settings["ssh_password_enc"])
+        self.assertEqual(fm.unprotect_secret(mgr.settings["ssh_password_enc"]), "s3cret-pass")
+        pub = mgr.public_settings()
+        self.assertTrue(pub["ssh_password_set"])
+        self.assertTrue(pub["ssh_password_decryptable"])
+        self.assertNotIn("ssh_password", pub)
+        self.assertNotIn("ssh_password_enc", pub)
+        # 重新加载后仍能解密
+        mgr2 = fm.Manager(data_dir=self.data_dir, frp_dir=str(make_legacy_frp_dir(self.base)), run_supervisor=False)
+        self.assertEqual(fm.unprotect_secret(mgr2.settings["ssh_password_enc"]), "s3cret-pass")
+
+        bad = mgr.update_settings({"server_port": "abc"})
+        self.assertFalse(bad["ok"])
+        clear = mgr.update_settings({"clear_ssh_password": True, "clear_auth_token": True})
+        self.assertTrue(clear["ok"])
+        self.assertEqual(mgr.settings["auth_token"], "")
+        self.assertEqual(mgr.settings["ssh_password_enc"], "")
+
+    def test_server_status_without_credentials(self):
+        mgr = self.new_manager()
+        res = mgr.server_status(force=True)
+        self.assertFalse(res["ok"])
+        if fm._paramiko is None:
+            self.assertEqual(res["code"], "no_paramiko")
+        else:
+            self.assertEqual(res["code"], "no_credentials")
+
+    # ------------------------------------------------------------------
+
+    def test_access_key_store_and_limiter(self):
+        store = fm.AccessKeyStore(self.base / "auth_data", initial_key="my-test-key")
+        self.assertTrue((self.base / "auth_data" / "access_key.json").exists())
+        self.assertFalse((self.base / "auth_data" / "access_key_initial.txt").exists())
+        raw = (self.base / "auth_data" / "access_key.json").read_text(encoding="utf-8")
+        self.assertNotIn("my-test-key", raw)
+        self.assertTrue(store.verify("my-test-key"))
+        self.assertFalse(store.verify("wrong"))
+        ok, msg = store.update("short")
+        self.assertFalse(ok)
+        ok, msg = store.update("new-test-key-2")
+        self.assertTrue(ok)
+        self.assertTrue(store.verify("new-test-key-2"))
+        self.assertFalse(store.verify("my-test-key"))
+        # 重新加载后仍能校验新密钥
+        store2 = fm.AccessKeyStore(self.base / "auth_data")
+        self.assertTrue(store2.verify("new-test-key-2"))
+
+        # 未显式提供密钥时生成随机密钥并写入初始密钥文件
+        store3 = fm.AccessKeyStore(self.base / "auth_data_auto")
+        initial_file = self.base / "auth_data_auto" / "access_key_initial.txt"
+        self.assertTrue(initial_file.exists())
+        auto_key = initial_file.read_text(encoding="utf-8").strip()
+        self.assertGreaterEqual(len(auto_key), 8)
+        self.assertTrue(store3.verify(auto_key))
+
+        limiter = fm.LoginLimiter(max_failures=3, window=300)
+        self.assertEqual(limiter.retry_after("1.2.3.4"), 0)
+        for _ in range(3):
+            limiter.fail("1.2.3.4")
+        self.assertGreater(limiter.retry_after("1.2.3.4"), 0)
+        self.assertEqual(limiter.retry_after("5.6.7.8"), 0)
+        limiter.success("1.2.3.4")
+        self.assertEqual(limiter.retry_after("1.2.3.4"), 0)
+
+    def test_http_api_integration(self):
+        frp_dir = make_legacy_frp_dir(self.base)
+        if self.fake_frpc is not None and os.name != "nt":
+            shutil.copy2(self.fake_frpc, frp_dir / "frpc")
+        mgr = self.new_manager(frp_dir=frp_dir)
+        server = fm.FrpHTTPServer(("127.0.0.1", 0), fm.Handler, mgr)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        thread.start()
+        base = "http://127.0.0.1:%d" % port
+        created_ids = []
+        try:
+            # 静态文件无需登录；API 默认拒绝
+            with urllib.request.urlopen(base + "/", timeout=10) as resp:
+                html = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 200)
+                self.assertIn("FRP 隧道台", html)
+                self.assertIn("login-screen", html)
+            with urllib.request.urlopen(base + "/style.css", timeout=10) as resp:
+                self.assertIn("--accent", resp.read().decode("utf-8"))
+            code, auth_status = http_call(base, "GET", "/api/auth/status")
+            self.assertEqual(code, 200)
+            self.assertFalse(auth_status["authenticated"])
+            code, unauth = http_call(base, "GET", "/api/state")
+            self.assertEqual(code, 401)
+            self.assertEqual(unauth["code"], "unauthorized")
+            code, _ = http_call(base, "POST", "/api/tunnels", {"name": "x", "type": "tcp", "local_port": 18000, "remote_port": 7200})
+            self.assertEqual(code, 401)
+
+            # 错误密钥 → 401；正确密钥 → 会话 Cookie
+            code, bad_login, bad_cookie = login_cookie(base, "wrong-key")
+            self.assertEqual(code, 401)
+            self.assertEqual(bad_login["code"], "invalid_key")
+            self.assertIsNone(bad_cookie)
+            code, ok_login, cookie = login_cookie(base, TEST_ACCESS_KEY)
+            self.assertEqual(code, 200, ok_login)
+            self.assertTrue(ok_login["authenticated"])
+            self.assertTrue(cookie and cookie.startswith(fm.SESSION_COOKIE_NAME + "="))
+
+            code, auth_status2 = http_call(base, "GET", "/api/auth/status", cookie=cookie)
+            self.assertTrue(auth_status2["authenticated"])
+
+            def call(method, path, body=None):
+                return http_call(base, method, path, body, cookie=cookie)
+
+            code, state = call("GET", "/api/state")
+            self.assertEqual(code, 200)
+            self.assertTrue(state["ok"])
+            self.assertEqual(state["summary"]["total"], 3)
+            self.assertEqual(len(state["tunnels"]), 3)
+            self.assertNotIn("auth_token", state["settings"])
+            self.assertTrue(state["settings"]["auth_token_set"])
+            self.assertIn("autostart", state)
+            panel = next(t for t in state["tunnels"] if t["name"] == "panel-7860")
+            self.assertEqual(panel["public_endpoint"]["display"], "203.0.113.10:7001")
+            self.assertIn("local", panel)
+            self.assertIn("public", panel)
+
+            code, missing = call("GET", "/api/nope")
+            self.assertEqual(code, 404)
+
+            # 日志接口
+            code, log_res = call("GET", "/api/tunnels/panel-7860/log?lines=20")
+            self.assertEqual(code, 200)
+            self.assertTrue(log_res["ok"])
+            self.assertIn("path", log_res)
+
+            # 跨站写请求被拒绝；同源正常
+            code, bad_origin = http_call(base, "POST", "/api/bulk", {"action": "stop"}, cookie=cookie, extra_headers={"Origin": "http://evil.example"})
+            self.assertEqual(code, 403)
+            self.assertEqual(bad_origin["code"], "bad_origin")
+            code, good_origin = http_call(base, "POST", "/api/bulk", {"action": "stop"}, cookie=cookie, extra_headers={"Origin": base})
+            self.assertEqual(code, 200, good_origin)
+
+            # 新增
+            code, created = call("POST", "/api/tunnels", {
+                "name": "api-demo", "type": "tcp", "local_ip": "127.0.0.1",
+                "local_port": 18080, "remote_port": 7100, "auto_start": False, "note": "api",
+            })
+            self.assertEqual(code, 200, created)
+            self.assertTrue(created["ok"])
+            new_id = created["tunnel"]["id"]
+            created_ids.append(new_id)
+
+            # 冲突 → 400
+            code, conflict = call("POST", "/api/tunnels", {
+                "name": "api-demo-2", "type": "tcp", "local_port": 18081, "remote_port": 7100,
+            })
+            self.assertEqual(code, 400)
+            self.assertFalse(conflict["ok"])
+            self.assertIn("占用", conflict["error"])
+
+            # 修改
+            code, updated = call("PUT", "/api/tunnels/" + new_id, {
+                "name": "api-demo", "type": "tcp", "local_ip": "127.0.0.1",
+                "local_port": 18085, "remote_port": 7100, "auto_start": True,
+            })
+            self.assertEqual(code, 200, updated)
+            self.assertTrue(updated["ok"])
+
+            # 自启动开关
+            code, auto = call("POST", "/api/tunnels/" + new_id + "/autostart", {"enabled": False})
+            self.assertEqual(code, 200)
+            self.assertFalse(auto["tunnel"]["auto_start"])
+
+            if self.fake_frpc is not None and os.name != "nt":
+                # 启动 → 状态 → 日志 → 停止
+                code, started = call("POST", "/api/tunnels/" + new_id + "/start", {})
+                self.assertEqual(code, 200, started)
+                self.assertTrue(started["ok"])
+                time.sleep(0.25)
+                code, state2 = call("GET", "/api/state")
+                row = next(t for t in state2["tunnels"] if t["id"] == new_id)
+                self.assertTrue(row["running"])
+                self.assertEqual(row["pids"], [started["pid"]])
+                code, log2 = call("GET", "/api/tunnels/" + new_id + "/log?lines=50")
+                self.assertTrue(any("start proxy success" in ln for ln in log2["lines"]))
+                code, stopped = call("POST", "/api/tunnels/" + new_id + "/stop", {})
+                self.assertEqual(code, 200, stopped)
+                self.assertTrue(stopped["ok"])
+
+            # 批量停止（含旧隧道，此时本机没有真实 frpc，只是 no-op）
+            code, bulk = call("POST", "/api/bulk", {"action": "stop"})
+            self.assertEqual(code, 200, bulk)
+            self.assertTrue(bulk["ok"], bulk)
+
+            # 设置保存：token 留空不覆盖
+            code, settings_res = call("PUT", "/api/settings", {
+                "frp_dir": str(frp_dir), "frpc_bin": "frpc", "server_addr": "203.0.113.10",
+                "server_port": 7000, "public_host": "203.0.113.10", "vhost_http_port": 7000,
+                "auth_token": "", "log_level": "info", "log_max_days": 3, "tls_enable": True,
+                "ssh_host": "203.0.113.10", "ssh_port": 22, "ssh_user": "root",
+                "frps_service": "frps", "frps_config": "/opt/frp/frps.toml", "panel_port": 18765,
+            })
+            self.assertEqual(code, 200, settings_res)
+            self.assertTrue(settings_res["ok"])
+            self.assertEqual(mgr.settings["auth_token"], LEGACY_TOKEN)
+
+            # 服务器状态（未配置 SSH 密码）
+            code, srv = call("GET", "/api/server/status?force=1")
+            self.assertEqual(code, 200)
+            self.assertFalse(srv["ok"])
+            self.assertIn(srv["code"], ("no_paramiko", "no_credentials"))
+
+            # 删除
+            code, deleted = call("DELETE", "/api/tunnels/" + new_id)
+            self.assertEqual(code, 200, deleted)
+            self.assertTrue(deleted["ok"])
+            created_ids.remove(new_id)
+            code, state3 = call("GET", "/api/state")
+            self.assertEqual(state3["summary"]["total"], 3)
+
+            # 修改访问密钥：短密钥被拒绝；合法密钥更新后旧密钥失效、当前会话仍有效
+            code, short_res = call("POST", "/api/auth/key", {"new_key": "123"})
+            self.assertEqual(code, 400)
+            code, key_res = call("POST", "/api/auth/key", {"new_key": "new-test-key-456"})
+            self.assertEqual(code, 200, key_res)
+            self.assertTrue(key_res["ok"])
+            code, old_login, _ = login_cookie(base, TEST_ACCESS_KEY)
+            self.assertEqual(code, 401)
+            code, new_login, new_cookie = login_cookie(base, "new-test-key-456")
+            self.assertEqual(code, 200, new_login)
+            self.assertTrue(new_cookie)
+            code, state4 = call("GET", "/api/state")
+            self.assertEqual(code, 200)
+
+            # 退出登录后 Cookie 失效
+            code, logout_res = call("POST", "/api/auth/logout", {})
+            self.assertEqual(code, 200)
+            self.assertTrue(logout_res["ok"])
+            code, after_logout = call("GET", "/api/state")
+            self.assertEqual(code, 401)
+            code, after_logout2 = http_call(base, "GET", "/api/state", cookie=new_cookie)
+            self.assertEqual(code, 200)
+        finally:
+            for tid in created_ids:
+                try:
+                    mgr.stop_tunnel(tid, quiet=True)
+                except Exception:
+                    pass
+            for t in list(mgr.tunnels):
+                try:
+                    mgr.stop_tunnel(t["id"], quiet=True)
+                except Exception:
+                    pass
+            server.shutdown()
+            server.server_close()
+            mgr.shutdown()
+            thread.join(timeout=3)
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

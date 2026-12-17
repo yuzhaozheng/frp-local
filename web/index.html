@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FRP 隧道台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='10' fill='%2311242e'/%3E%3Cpath d='M14 18h20M14 30h20M24 18v12' stroke='%2364d0c5' stroke-width='3' stroke-linecap='round'/%3E%3Ccircle cx='14' cy='18' r='3' fill='%23fff'/%3E%3Ccircle cx='34' cy='30' r='3' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="login-screen" class="login-screen" hidden>
+  <form id="login-form" class="login-card" autocomplete="off">
+    <div class="login-brand">
+      <svg class="brand-mark" viewBox="0 0 48 32" aria-hidden="true">
+        <rect x="1" y="4" width="14" height="24" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/>
+        <rect x="33" y="4" width="14" height="24" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/>
+        <circle cx="8" cy="11" r="2" fill="currentColor"/>
+        <circle cx="8" cy="21" r="2" fill="currentColor"/>
+        <circle cx="40" cy="11" r="2" fill="currentColor"/>
+        <circle cx="40" cy="21" r="2" fill="currentColor"/>
+        <path d="M15 11 C 21 11, 20 21, 33 21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        <path d="M15 21 C 21 21, 20 11, 33 11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" opacity=".45" stroke-dasharray="2 3"/>
+      </svg>
+      <div class="brand-text">
+        <h1>FRP 隧道台</h1>
+        <p>请输入访问密钥以继续</p>
+      </div>
+    </div>
+    <label class="login-label" for="login-key">访问密钥</label>
+    <div class="login-input-row">
+      <input id="login-key" class="input mono" type="password" name="access-key" placeholder="输入访问密钥" autocomplete="current-password" required data-autofocus>
+      <button id="login-toggle" class="icon-btn" type="button" title="显示 / 隐藏密钥" aria-label="显示或隐藏访问密钥"></button>
+    </div>
+    <div class="form-error" id="login-error"></div>
+    <button class="btn accent login-submit" type="submit" id="login-submit">进入控制台</button>
+    <p class="login-foot">仅限授权访问 · 登录状态保持 7 天 · 密钥以 PBKDF2 哈希保存在本机</p>
+  </form>
+</div>
+
+<div id="app-shell" hidden>
+<header class="topbar">
+  <div class="brand">
+    <svg class="brand-mark" viewBox="0 0 48 32" aria-hidden="true">
+      <rect x="1" y="4" width="14" height="24" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/>
+      <rect x="33" y="4" width="14" height="24" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/>
+      <circle cx="8" cy="11" r="2" fill="currentColor"/>
+      <circle cx="8" cy="21" r="2" fill="currentColor"/>
+      <circle cx="40" cy="11" r="2" fill="currentColor"/>
+      <circle cx="40" cy="21" r="2" fill="currentColor"/>
+      <path d="M15 11 C 21 11, 20 21, 33 21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      <path d="M15 21 C 21 21, 20 11, 33 11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" opacity=".45" stroke-dasharray="2 3"/>
+    </svg>
+    <div class="brand-text">
+      <h1>FRP 隧道台</h1>
+      <p id="brand-sub">正在读取本机隧道…</p>
+    </div>
+  </div>
+
+  <div class="ticker" id="ticker" aria-live="polite">
+    <div class="ticker-item"><span class="t-dot idle"></span><span class="t-label">进程</span><strong id="tick-process">–</strong></div>
+    <div class="ticker-item"><span class="t-dot idle"></span><span class="t-label">本机服务</span><strong id="tick-local">–</strong></div>
+    <div class="ticker-item"><span class="t-dot idle"></span><span class="t-label">公网入口</span><strong id="tick-public">–</strong></div>
+  </div>
+
+  <div class="topbar-actions">
+    <button id="autostart-chip" class="autostart-chip" type="button" title="登录 Windows 后的自启动设置">
+      <span class="chip-led"></span><span id="autostart-chip-text">开机自启</span>
+    </button>
+    <button id="refresh-btn" class="icon-btn on-dark" type="button" title="刷新状态" aria-label="刷新状态"></button>
+    <button id="logout-btn" class="icon-btn on-dark" type="button" title="退出登录" aria-label="退出登录"></button>
+    <button id="add-btn" class="btn accent" type="button"></button>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="panel tunnel-panel" aria-labelledby="tunnels-title">
+    <div class="panel-head">
+      <div class="panel-heading">
+        <h2 id="tunnels-title">隧道链路</h2>
+        <p>本机服务穿过 frps 服务器，暴露为公网入口</p>
+      </div>
+      <div class="bulk-actions" role="group" aria-label="批量操作">
+        <button class="btn ghost small" type="button" data-bulk="start">全部启动</button>
+        <button class="btn ghost small" type="button" data-bulk="restart">全部重启</button>
+        <button class="btn ghost small" type="button" data-bulk="stop">全部停止</button>
+      </div>
+    </div>
+    <div id="tunnel-list" class="tunnel-list" aria-live="polite">
+      <div class="loading-state">
+        <span class="spinner"></span>
+        <p>正在探测隧道状态…</p>
+      </div>
+    </div>
+    <div class="panel-foot">
+      <span class="legend"><i class="t-dot ok"></i>运行正常</span>
+      <span class="legend"><i class="t-dot warn"></i>进程在但链路异常</span>
+      <span class="legend"><i class="t-dot idle"></i>已停止</span>
+      <span class="legend-note">每 5 秒自动刷新本机状态</span>
+    </div>
+  </section>
+
+  <aside class="rail">
+    <section class="panel server-panel" id="server-panel" aria-labelledby="server-title">
+      <div class="panel-head compact">
+        <div class="panel-heading">
+          <h2 id="server-title">交换服务器</h2>
+          <p id="server-sub">frps 服务状态</p>
+        </div>
+        <button id="server-refresh-btn" class="icon-btn" type="button" title="刷新服务器状态" aria-label="刷新服务器状态"></button>
+      </div>
+      <div id="server-body" class="server-body">
+        <div class="loading-state small"><span class="spinner"></span><p>正在查询服务器…</p></div>
+      </div>
+    </section>
+
+    <section class="panel env-panel" aria-labelledby="env-title">
+      <div class="panel-head compact">
+        <div class="panel-heading">
+          <h2 id="env-title">运行环境</h2>
+        </div>
+        <button id="settings-btn" class="btn ghost small" type="button">设置</button>
+      </div>
+      <dl id="env-list" class="env-list"></dl>
+    </section>
+  </aside>
+</main>
+</div>
+
+<div id="modal-root"></div>
+<div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>
