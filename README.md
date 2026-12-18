@@ -18,7 +18,7 @@ FRP 隧道台是一个轻量的本地 Web 管理面板：它扫描并纳管本�
 1. **观测**：本机有多少条内网穿透、哪些 frpc 在运行、本机目标服务和公网入口是否连通。
 2. **CRUD**：在网页里新增、编辑、删除隧道，启停或重启对应 frpc 进程。
 3. **自启动**：登录 Windows 后自动在后台启动面板，并拉起开启了「自启」的隧道；frpc 异常退出会按退避间隔自动重启。
-4. **服务器观测（可选）**：通过 SSH 查看远端 `frps.service` 状态、内存、监听端口、连接数和 `journalctl` 日志，必要时重启 frps。
+4. **服务器观测与测通（可选）**：通过 SSH 查看远端 `frps.service` 状态、内存、监听端口、连接数和 `journalctl` 日志，必要时重启 frps；配置完成后可一键「测通」，逐项校验 frpc 程序、控制端口、SSH、frps 服务与监听端口，并比对服务器 `frps.toml` 与本机的 Token / TLS / 端口配置是否一致。
 
 它**不做什么**：不转发流量、不修改服务器 frps 配置、不做多用户/角色权限。面板提供单密钥登录，但如果要暴露到公网，仍建议再加 HTTPS 反向代理和 IP 白名单。
 
@@ -75,7 +75,7 @@ frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
 
 启动成功的标志：控制台出现 `FRP 隧道台 已启动：http://127.0.0.1:18765/`，并且项目下生成 `data/` 目录（含 `data/manager.log`）。
 
-> Windows 的 `.bat`、`.vbs`、`.url` 使用 CRLF 换行（批处理标签在 LF 换行下可能无法跳转）。
+> Windows 的 `.bat`、`.url` 使用 CRLF 换行（批处理标签在 LF 换行下可能无法跳转）；`.vbs` 必须使用 UTF-16LE（带 BOM）+ CRLF 保存，否则 WScript 在中文系统上会按 GBK 解析 UTF-8 文本并报「语句未结束」。
 
 ### 首次启动配置
 
@@ -134,8 +134,26 @@ frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
 - 前置：本机安装 `paramiko`（`install_deps.bat`），在「设置 → 服务器 SSH 观测」填一次 SSH 密码（或私钥路径）。
 - 密码使用 Windows DPAPI 加密后保存为 `ssh_password_enc`，接口只返回 `ssh_password_set`，不回显明文；面板日志不记录凭据。
 - 展示内容：`systemctl show frps`（ActiveState、SubState、MainPID、启动时间、内存）、`ps`（运行时长、CPU）、`ss -lntp`（frps 监听端口）、`ss -tnp`（连接数）。
-- 日志：`journalctl -u frps --no-pager -n N -o short-iso`，支持按关键词/隧道名筛选。
+- 日志：`journalctl -u frps --no-pager -n N -o short-iso`，支持按关键词/隧道名筛选。 
 - 操作：重启 frps（`systemctl restart frps`，需二次确认；重启期间所有隧道会短暂断开并自动重连）。
+
+### 5. 链路测通
+
+两个入口：交换服务器面板的「测通」按钮（使用已保存的设置），以及「设置」弹窗底部的「测通」按钮（**直接使用表单中当前填写的值测试**，无需先保存，也不会写入配置）。
+
+后端 `POST /api/server/test` 逐项检测并返回结构化结果（通过 / 注意 / 未通过 / 跳过）：
+
+1. **本机 frpc 程序**：`frp 运行目录` + `frpc 程序名或路径` 是否存在，找不到时回退 `PATH`。
+2. **frps 控制端口**：从本机 TCP 直连 `server_addr:server_port`，报告耗时或失败原因（超时 / 连接被拒绝）。
+3. **HTTP vhost 端口**：当 `vhost_http_port` 与 `server_port` 不同时单独测试。
+4. **SSH 与服务器内部检查**（需 `paramiko` 与 SSH 凭据，否则标记「跳过」）：
+   - SSH 登录；
+   - `systemctl is-active <frps_service>` 服务状态；
+   - `ss -lnt` 监听端口是否包含 frps 端口与 vhost 端口；
+   - 读取服务器 `frps_config`（默认 `/opt/frp/frps.toml`），与本机设置比对 **Token**（`auth.token`）、**TLS**（`transport.tls.force`）、**端口**（`bindPort` / `vhostHTTPPort`）。Token 只在内存中比对，不会出现在返回值或日志里。
+5. **隧道链路概况**：列出各隧道的进程、本机服务、公网入口探测结果，仅作参考，不计入服务器测通是否通过。
+
+测通结果在弹窗内以清单展示：每项包含状态、详情与修复提示；顶部汇总通过 / 注意 / 未通过 / 跳过数量；服务器面板测通可点「重新测通」。
 
 ## 六、核心流程
 
@@ -189,6 +207,7 @@ frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
 | GET / POST | `/api/autostart` | 需要 | 查询 / 开关面板开机自启（`{"enabled": true/false}`） |
 | GET | `/api/server/status?force=1` | 需要 | 服务器 frps 状态（SSH） |
 | GET | `/api/server/logs?lines=200&q=关键词` | 需要 | 服务器 journalctl 日志 |
+| POST | `/api/server/test` | 需要 | 链路测通（可在请求体中携带未保存的表单设置，如 `server_addr`、`server_port`、`auth_token`、`ssh_*` 等） |
 | POST | `/api/server/restart` | 需要 | 重启服务器 frps（需二次确认） |
 
 写操作（POST / PUT / DELETE）若携带 `Origin` 头，必须与 `Host` 同源，否则返回 `403 bad_origin`。
@@ -215,7 +234,7 @@ frp-manager/
 │  ├─ logs/<id>.log           # 每条隧道的 frpc 日志
 │  └─ manager.log             # 面板自身日志
 ├─ tests/
-│  ├─ test_manager.py         # 13 个单元 / API 集成测试（含访问控制）
+│  ├─ test_manager.py         # 15 个单元 / API 集成测试（含访问控制与链路测通）
 │  └─ fake_frpc.c             # 测试用假 frpc（Linux 下用 gcc 编译）
 ├─ .gitignore
 └─ README.md
@@ -275,6 +294,15 @@ HTTP 探测超时 1.6 秒、TCP 探测超时 1 秒。上游服务响应慢时会
 **无法观测服务器（`no_paramiko` / `no_credentials`）？**
 先双击 `install_deps.bat` 安装 `paramiko` 并重启面板；再到「设置 → 服务器 SSH 观测」填 SSH 密码，保存后点服务器面板的刷新按钮。
 
+**测通显示 Token 不一致 / TLS 未通过？**
+说明服务器 `frps.toml` 与本机「设置 → frpc 连接与认证」中的配置不同。按测通给出的提示把本机 `认证 Token`、`启用 TLS` 或 `frps bindPort` 改成与服务器一致后重新测通；如果测通用的是设置弹窗里尚未保存的值，记得点「保存设置」并重启运行中的隧道。
+
+**测通里 SSH 一项显示「跳过」？**
+未安装 `paramiko` 或未填写 SSH 地址 / 用户名 / 密码（密钥）时会跳过服务器内部检查，此时仍会测试本机 frpc 与控制端口。安装 `paramiko` 并填写「设置 → 服务器 SSH 观测」后可校验 Token / TLS 一致性。
+
+**测通提示「服务器未监听端口」但 frps 运行中？**
+核对「设置 → frps bindPort / HTTP vhost 端口」与服务器 `frps.toml` 的 `bindPort` / `vhostHTTPPort`；如果 frps 使用了其他 systemd 服务名，把「设置 → systemd 服务名」改成对应名称。
+
 **删除隧道会删日志吗？**
 不会。删除会停止进程并删除 `data/config.json` 中的记录和 `data/configs/<id>.toml`，`data/logs/<id>.log` 保留。
 
@@ -287,4 +315,4 @@ HTTP 探测超时 1.6 秒、TCP 探测超时 1 秒。上游服务响应慢时会
 python -m unittest discover -s tests -v
 ```
 
-共 13 个测试，在 Linux 沙箱中用 `gcc` 编译 `tests/fake_frpc.c` 作为假 frpc，覆盖：TOML 容错解析、既有配置导入、设置脱敏、CRUD 校验、进程启停/重启、日志分析、旧进程接管、未纳管进程检测、开机自启 VBS、设置更新（token 保持、密码加密解密）、访问密钥存储与登录限速、无凭据服务器状态，以及带登录/登出/改密钥/跨站校验的 HTTP API 全流程。
+共 15 个测试，在 Linux 沙箱中用 `gcc` 编译 `tests/fake_frpc.c` 作为假 frpc，覆盖：TOML 容错解析、既有配置导入、设置脱敏、CRUD 校验、进程启停/重启、日志分析、旧进程接管、未纳管进程检测、开机自启 VBS、设置更新（token 保持、密码加密解密）、访问密钥存储与登录限速、无凭据服务器状态、链路测通（临时覆盖设置、端口探测、模拟 SSH 下的服务/监听端口/Token/TLS/端口配置校验），以及带登录/登出/改密钥/跨站校验的 HTTP API 全流程。

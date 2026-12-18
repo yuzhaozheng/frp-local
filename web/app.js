@@ -25,6 +25,7 @@
     logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/>',
     eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
     eyeOff: '<path d="M9.9 4.24A9.1 9.1 0 0 1 12 4c6.5 0 10 8 10 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M6.61 6.61A18.4 18.4 0 0 0 2 12s3.5 8 10 8a9.7 9.7 0 0 0 5.39-1.61"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><path d="m2 2 20 20"/>',
+    plug: '<path d="M9 2v6M15 2v6"/><path d="M6 8h12v3a6 6 0 0 1-6 6 6 6 0 0 1-6-6z"/><path d="M12 17v5"/>',
   };
 
   function icon(name) {
@@ -561,6 +562,7 @@
         '<div class="server-actions">' +
           '<button class="btn small primary" type="button" data-server-act="fix">' + esc(labels[code] || '打开设置') + '</button>' +
           '<button class="btn small ghost" type="button" data-server-act="retry">' + icon('refresh') + '重试</button>' +
+          '<button class="btn small ghost" type="button" data-server-act="test">' + icon('plug') + '测通</button>' +
         '</div>' +
         '<div class="server-checked">本机隧道状态仍然正常监测中</div>';
       return;
@@ -588,8 +590,80 @@
       '<div class="server-actions">' +
         '<button class="btn small primary" type="button" data-server-act="logs">' + icon('terminal') + '查看日志</button>' +
         '<button class="btn small ghost" type="button" data-server-act="restart">' + icon('restart') + '重启 frps</button>' +
+        '<button class="btn small ghost" type="button" data-server-act="test">' + icon('plug') + '测通</button>' +
       '</div>' +
       '<div class="server-checked">检查于 ' + esc(fmtTime(s.checked_at)) + (s.cached ? '（缓存）' : '') + '</div>';
+  }
+
+  // ------------------------------------------------------------------
+  // 链路测通结果渲染
+  // ------------------------------------------------------------------
+
+  function selftestStatusMeta(status) {
+    if (status === 'ok') return { cls: 'ok', icon: 'check', label: '通过' };
+    if (status === 'warn') return { cls: 'warn', icon: 'alert', label: '注意' };
+    if (status === 'fail') return { cls: 'fail', icon: 'close', label: '未通过' };
+    return { cls: 'skip', icon: 'info', label: '跳过' };
+  }
+
+  function selftestHtml(res) {
+    if (!res || res.ok === false) {
+      return '<div class="selftest-empty">' + esc((res && (res.message || res.error)) || '测通失败') + '</div>';
+    }
+    const checks = res.checks || [];
+    const sm = res.summary || {};
+    const overallCls = !res.passed ? 'fail' : (sm.warn ? 'warn' : 'ok');
+    let html = '<div class="selftest-head ' + overallCls + '">' +
+      '<div class="selftest-head-icon">' + icon(res.passed ? (sm.warn ? 'alert' : 'check') : 'close') + '</div>' +
+      '<div class="selftest-head-main">' +
+        '<strong>' + esc(res.message || (res.passed ? '测通完成' : '测通未通过')) + '</strong>' +
+        '<span>' + esc(sm.pass || 0) + ' 项通过' +
+          (sm.warn ? ' · ' + esc(sm.warn) + ' 项注意' : '') +
+          (sm.fail ? ' · ' + esc(sm.fail) + ' 项未通过' : '') +
+          (sm.skip ? ' · ' + esc(sm.skip) + ' 项跳过' : '') +
+          ' · ' + esc(fmtTime(res.checked_at)) + '</span>' +
+      '</div>' +
+    '</div>';
+    html += '<ul class="selftest-list">';
+    checks.forEach(function (c) {
+      const meta = selftestStatusMeta(c.status);
+      html += '<li class="selftest-item ' + meta.cls + '">' +
+        '<span class="selftest-item-icon">' + icon(meta.icon) + '</span>' +
+        '<div class="selftest-item-main">' +
+          '<div class="selftest-item-title">' + esc(c.title || '') + '<span class="selftest-badge ' + meta.cls + '">' + meta.label + '</span></div>' +
+          (c.detail ? '<div class="selftest-item-detail">' + esc(c.detail) + '</div>' : '') +
+          (c.hint ? '<div class="selftest-item-hint">' + esc(c.hint) + '</div>' : '') +
+        '</div>' +
+      '</li>';
+    });
+    html += '</ul>';
+    const ts = res.tunnels || [];
+    if (ts.length) {
+      const tsm = res.tunnel_summary || {};
+      const total = tsm.total != null ? tsm.total : ts.length;
+      html += '<div class="selftest-tunnels-head">隧道链路概况<span>' +
+        esc(tsm.running || 0) + '/' + esc(total) + ' 运行 · ' +
+        esc(tsm.local_ok || 0) + '/' + esc(total) + ' 本机可达 · ' +
+        esc(tsm.public_ok || 0) + ' 公网可达</span></div>';
+      html += '<ul class="selftest-tunnels">';
+      ts.forEach(function (t) {
+        const localOk = t.local_ok === true;
+        const pubOk = t.public_ok === true;
+        const pubCls = t.public_ok === null ? 'skip' : (pubOk ? 'ok' : 'fail');
+        const rowCls = (!t.running || !localOk || t.public_ok === false) ? 'warn' : 'ok';
+        html += '<li class="selftest-tunnel ' + rowCls + '">' +
+          '<div class="selftest-tunnel-name">' + esc(t.name) +
+            ' <span class="type-chip ' + esc(t.type) + '">' + esc(String(t.type || '').toUpperCase()) + '</span></div>' +
+          '<div class="selftest-tunnel-bits">' +
+            '<span class="selftest-bit ' + (t.running ? 'ok' : 'fail') + '">' + (t.running ? '进程运行中' : '进程未运行') + '</span>' +
+            '<span class="selftest-bit ' + (localOk ? 'ok' : 'fail') + '">本机 ' + esc(t.local_detail || (localOk ? '可连通' : '不可达')) + '</span>' +
+            '<span class="selftest-bit ' + pubCls + '">公网 ' + esc(t.public_detail || (t.public_ok === null ? '无需探测' : (pubOk ? '可连通' : '不可达'))) + '</span>' +
+          '</div>' +
+        '</li>';
+      });
+      html += '</ul>';
+    }
+    return html;
   }
 
   // ------------------------------------------------------------------
@@ -1171,8 +1245,11 @@
           '<div class="field" style="justify-content:flex-end"><button class="btn ghost" type="button" id="change-key-btn">更新访问密钥</button></div>' +
           '<div class="field full"><span class="hint">访问密钥只保存 PBKDF2 哈希（data/access_key.json），不保存明文。更新后其他已登录设备需要用新密钥重新登录。</span></div>' +
         '</div>' +
+
+        '<div id="settings-test-result" class="selftest-box" hidden></div>' +
       '</div>' +
       '<div class="modal-foot">' +
+        '<button class="btn ghost selftest-trigger" type="button" id="settings-test-btn">' + icon('plug') + '测通</button>' +
         '<button class="btn ghost" type="button" data-close-modal>取消</button>' +
         '<button class="btn primary" type="submit" id="settings-save-btn">保存设置</button>' +
       '</div>' +
@@ -1217,11 +1294,7 @@
       }
     });
 
-    const form = $('#settings-form');
-    form.addEventListener('submit', async function (e) {
-      e.preventDefault();
-      const errBox = $('#settings-form-error');
-      errBox.classList.remove('show');
+    function collectSettingsPayload() {
       const payload = {
         frp_dir: $('#s-frp-dir').value.trim(),
         frpc_bin: $('#s-frpc-bin').value.trim(),
@@ -1246,6 +1319,40 @@
       const sshPass = $('#s-ssh-password').value;
       if (sshPass) payload.ssh_password = sshPass;
       if ($('#s-clear-ssh-password') && $('#s-clear-ssh-password').checked) payload.clear_ssh_password = true;
+      return payload;
+    }
+
+    const testBtn = $('#settings-test-btn');
+    if (testBtn) testBtn.addEventListener('click', async function () {
+      if (testBtn.disabled) return;
+      const box = $('#settings-test-result');
+      testBtn.disabled = true;
+      const oldHtml = testBtn.innerHTML;
+      testBtn.innerHTML = '<span class="spinner"></span>测通中…';
+      if (box) {
+        box.hidden = false;
+        box.innerHTML = '<div class="selftest-loading"><span class="spinner"></span><span>正在逐项测通，请稍候…</span></div>';
+      }
+      try {
+        const res = await api('/api/server/test', { method: 'POST', body: collectSettingsPayload() });
+        if (box) box.innerHTML = selftestHtml(res);
+        if (res.passed) toast(res.message || '测通完成', (res.summary && res.summary.warn) ? 'warn' : 'ok', 3600);
+        else toast(res.message || '测通未通过', 'warn', 4600);
+        if (box) box.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      } catch (err) {
+        if (box) box.innerHTML = '<div class="form-error show" style="margin:0">' + esc(err.message || '测通请求失败') + '</div>';
+      } finally {
+        testBtn.disabled = false;
+        testBtn.innerHTML = oldHtml;
+      }
+    });
+
+    const form = $('#settings-form');
+    form.addEventListener('submit', async function (e) {
+      e.preventDefault();
+      const errBox = $('#settings-form-error');
+      errBox.classList.remove('show');
+      const payload = collectSettingsPayload();
 
       const btn = $('#settings-save-btn');
       btn.disabled = true;
@@ -1289,6 +1396,45 @@
       toast(e.message || '重启 frps 失败', 'error');
       loadServer(true);
     }
+  }
+
+  function openServerTest() {
+    const html =
+      '<div class="modal-head">' +
+        '<div><h3 id="modal-title">链路测通</h3><p>逐项检查 frpc 程序、控制端口、SSH、frps 服务与 Token / TLS 一致性</p></div>' +
+        '<button class="icon-btn" type="button" data-close-modal aria-label="关闭">' + icon('close') + '</button>' +
+      '</div>' +
+      '<div class="modal-body">' +
+        '<div id="server-test-result" class="selftest-box">' +
+          '<div class="selftest-loading"><span class="spinner"></span><span>正在逐项测通，请稍候…</span></div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="modal-foot">' +
+        '<button class="btn ghost" type="button" data-close-modal>关闭</button>' +
+        '<button class="btn primary" type="button" id="server-test-rerun">' + icon('plug') + '重新测通</button>' +
+      '</div>';
+    openModal(html, { name: 'server-test', size: 'wide' });
+    const run = async function () {
+      const box = $('#server-test-result');
+      const btn = $('#server-test-rerun');
+      if (!box) return;
+      if (btn) btn.disabled = true;
+      box.innerHTML = '<div class="selftest-loading"><span class="spinner"></span><span>正在逐项测通，请稍候…</span></div>';
+      try {
+        const res = await api('/api/server/test', { method: 'POST', body: {} });
+        if (!$('#server-test-result')) return;
+        box.innerHTML = selftestHtml(res);
+      } catch (err) {
+        if ($('#server-test-result')) {
+          box.innerHTML = '<div class="form-error show" style="margin:0">' + esc(err.message || '测通请求失败') + '</div>';
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    };
+    const rerun = $('#server-test-rerun');
+    if (rerun) rerun.addEventListener('click', run);
+    run();
   }
 
   // ------------------------------------------------------------------
@@ -1350,6 +1496,7 @@
       if (act === 'logs') openServerLogs();
       else if (act === 'restart') restartServer();
       else if (act === 'retry') loadServer(true);
+      else if (act === 'test') openServerTest();
       else if (act === 'fix') openSettings('ssh');
     });
 

@@ -36,7 +36,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 APP_NAME = "FRP 隧道控制台"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 DEFAULT_PANEL_PORT = 18765
@@ -1651,24 +1651,26 @@ class Manager:
             "log_path": str(log_path),
         }
 
-    def tunnel_status(self, tunnel: Dict[str, Any], all_procs: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    def tunnel_status(self, tunnel: Dict[str, Any], all_procs: Optional[List[Dict[str, Any]]] = None,
+                      settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        cfg = settings if isinstance(settings, dict) else self.settings
         procs = self.processes_for_tunnel(tunnel, all_procs)
         local_host = str(tunnel.get("local_ip") or "127.0.0.1")
         if local_host in ("0.0.0.0", "::", ""):
             local_host = "127.0.0.1"
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             local_fut = pool.submit(self.probe_tcp, local_host, int(tunnel.get("local_port") or 0), 0.6)
-            public_fut = pool.submit(self.probe_public, tunnel, self.settings)
+            public_fut = pool.submit(self.probe_public, tunnel, cfg)
             local_res = local_fut.result()
             public_res = public_fut.result()
         log_path = self.effective_log_path(tunnel, procs)
         log_info = self.analyze_log(log_path, procs)
-        endpoint = public_endpoint(tunnel, self.settings)
+        endpoint = public_endpoint(tunnel, cfg)
         our_cfg = self.tunnel_config_path(tunnel)
         adopted = bool(procs) and not any(
             _extract_config_arg(p.get("cmdline", "")) and same_path(
                 _extract_config_arg(p.get("cmdline", "")) if os.path.isabs(_extract_config_arg(p.get("cmdline", "")))
-                else os.path.join(str(self.settings.get("frp_dir") or ""), _extract_config_arg(p.get("cmdline", ""))),
+                else os.path.join(str(cfg.get("frp_dir") or ""), _extract_config_arg(p.get("cmdline", ""))),
                 str(our_cfg),
             ) for p in procs
         )
@@ -1824,14 +1826,19 @@ class Manager:
 
     # ---------------------- 服务器观测（SSH，可选） ----------------------
 
-    def _ssh_connect(self):
+    def _ssh_connect(self, settings: Optional[Dict[str, Any]] = None):
         if _paramiko is None:
             raise RuntimeError("NO_PARAMIKO")
-        host = str(self.settings.get("ssh_host") or "").strip()
-        port = as_int(self.settings.get("ssh_port"), 22) or 22
-        user = str(self.settings.get("ssh_user") or "").strip()
-        key_path = str(self.settings.get("ssh_key") or "").strip()
-        password = unprotect_secret(str(self.settings.get("ssh_password_enc") or ""))
+        cfg = settings if isinstance(settings, dict) else self.settings
+        host = str(cfg.get("ssh_host") or "").strip()
+        port = as_int(cfg.get("ssh_port"), 22) or 22
+        user = str(cfg.get("ssh_user") or "").strip()
+        key_path = str(cfg.get("ssh_key") or "").strip()
+        plain_password = cfg.get("_test_ssh_password_plain")
+        if plain_password is not None:
+            password = str(plain_password)
+        else:
+            password = unprotect_secret(str(cfg.get("ssh_password_enc") or ""))
         if not host or not user:
             raise RuntimeError("NO_CREDENTIALS:请在「设置」中填写服务器地址和 SSH 用户名")
         if not password and not key_path:
@@ -2033,6 +2040,389 @@ class Manager:
                     client.close()
                 except Exception:
                     pass
+
+    # ---------------------- 链路测通 ----------------------
+
+    def _selftest_settings(self, overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """把设置表单里尚未保存的临时值合并到当前设置，用于「测通」（不会落盘）。"""
+        eff = dict(self.settings)
+        if not isinstance(overrides, dict):
+            return eff
+        for key in SETTINGS_EDITABLE:
+            if key not in overrides or overrides[key] is None:
+                continue
+            val = overrides[key]
+            if key in ("server_port", "vhost_http_port", "vhost_https_port", "ssh_port", "panel_port", "log_max_days", "server_cache_seconds"):
+                number = as_int(val)
+                if number is not None:
+                    eff[key] = number
+            elif key == "tls_enable":
+                eff[key] = as_bool(val)
+            else:
+                eff[key] = str(val).strip()
+        if str(overrides.get("auth_token") or "").strip():
+            eff["auth_token"] = str(overrides["auth_token"]).strip()
+        if as_bool(overrides.get("clear_auth_token"), False):
+            eff["auth_token"] = ""
+        if str(overrides.get("ssh_password") or ""):
+            eff["_test_ssh_password_plain"] = str(overrides["ssh_password"])
+        elif as_bool(overrides.get("clear_ssh_password"), False):
+            eff["ssh_password_enc"] = ""
+            eff["_test_ssh_password_plain"] = None
+        return eff
+
+    @staticmethod
+    def _selftest_item(key: str, title: str, status: str, detail: str, hint: str = "") -> Dict[str, Any]:
+        return {"key": key, "title": title, "status": status, "detail": detail, "hint": hint}
+
+    def _selftest_frpc_path(self, eff: Dict[str, Any]) -> Path:
+        default_bin = "frpc.exe" if os.name == "nt" else "frpc"
+        raw = Path(str(eff.get("frpc_bin") or default_bin))
+        if raw.is_absolute():
+            return raw
+        frp_dir = Path(str(eff.get("frp_dir") or ""))
+        candidate = frp_dir / raw
+        if candidate.exists():
+            return candidate
+        fallback = shutil.which(str(raw))
+        if fallback:
+            return Path(fallback)
+        return candidate
+
+    def _selftest_ssh_checks(self, eff: Dict[str, Any], checks: List[Dict[str, Any]]) -> None:
+        host = str(eff.get("ssh_host") or "").strip()
+        user = str(eff.get("ssh_user") or "").strip()
+        key_path = str(eff.get("ssh_key") or "").strip()
+        plain_password = eff.get("_test_ssh_password_plain")
+        password = str(plain_password) if plain_password is not None else unprotect_secret(str(eff.get("ssh_password_enc") or ""))
+        if _paramiko is None:
+            checks.append(self._selftest_item(
+                "ssh", "服务器内部检查（SSH）", "skip", "尚未安装 paramiko，已跳过 SSH 检查",
+                "运行 install_deps.bat 安装 paramiko 并重启面板后，可进一步校验 frps 服务、监听端口与配置一致性",
+            ))
+            return
+        if not host or not user or (not password and not key_path):
+            checks.append(self._selftest_item(
+                "ssh", "服务器内部检查（SSH）", "skip", "未配置完整的 SSH 凭据，已跳过服务器内部检查",
+                "在「设置 → 服务器 SSH 观测」填写地址、用户名与密码/密钥后，可校验 frps 服务与 Token / TLS 是否一致",
+            ))
+            return
+
+        service = re.sub(r"[^A-Za-z0-9_.@-]", "", str(eff.get("frps_service") or "frps")) or "frps"
+        cfg_path = str(eff.get("frps_config") or "").strip()
+        client = None
+        out = ""
+        try:
+            try:
+                client = self._ssh_connect(eff)
+            except Exception as exc:
+                payload = self._server_error_payload(exc)
+                checks.append(self._selftest_item(
+                    "ssh", "SSH 连接", "fail", payload.get("message") or "SSH 连接失败",
+                    "检查「设置 → 服务器 SSH 观测」中的地址、端口、用户名、密码或密钥路径",
+                ))
+                return
+            checks.append(self._selftest_item(
+                "ssh", "SSH 连接", "ok", f"已登录 {user}@{host}:{as_int(eff.get('ssh_port'), 22) or 22}",
+            ))
+
+            # 一次 SSH 往返取回：服务状态 / 监听端口 / frps 配置文件
+            script = (
+                "echo '__FRPMGR_SVC__'; "
+                f"systemctl is-active {shlex.quote(service)} 2>/dev/null || true; "
+                "echo '__FRPMGR_SS__'; "
+                "(ss -lnt 2>/dev/null || netstat -lnt 2>/dev/null) || true; "
+                "echo '__FRPMGR_CFG__'; "
+                + (f"cat {shlex.quote(cfg_path)} 2>/dev/null; echo '__FRPMGR_CFG_EXIT__'$?; " if cfg_path else "echo '__FRPMGR_CFG_EXIT__1'; ")
+            )
+            try:
+                _, out, _ = self._ssh_exec(client, script, timeout=18)
+            except Exception as exc:
+                payload = self._server_error_payload(exc)
+                checks.append(self._selftest_item(
+                    "ssh_exec", "服务器信息读取", "fail", payload.get("message") or "SSH 执行命令失败",
+                    "SSH 登录成功但读取服务器信息失败，请检查账号权限",
+                ))
+                return
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+        svc_text = ""
+        ss_text = ""
+        cfg_text = ""
+        cfg_exit = 1
+        section = ""
+        for raw_line in out.splitlines():
+            line = raw_line.rstrip("\r")
+            if line == "__FRPMGR_SVC__":
+                section = "svc"
+                continue
+            if line == "__FRPMGR_SS__":
+                section = "ss"
+                continue
+            if line == "__FRPMGR_CFG__":
+                section = "cfg"
+                continue
+            if line.startswith("__FRPMGR_CFG_EXIT__"):
+                try:
+                    cfg_exit = int(line[len("__FRPMGR_CFG_EXIT__"):].strip() or "1")
+                except Exception:
+                    cfg_exit = 1
+                section = ""
+                continue
+            if section == "svc":
+                svc_text += line + "\n"
+            elif section == "ss":
+                ss_text += line + "\n"
+            elif section == "cfg":
+                cfg_text += line + "\n"
+
+        # 1) frps 服务状态
+        state = (svc_text.strip().splitlines()[-1].strip() if svc_text.strip() else "")
+        if state == "active":
+            checks.append(self._selftest_item("frps_service", f"frps 服务（{service}.service）", "ok", "服务状态 active"))
+        elif state:
+            checks.append(self._selftest_item(
+                "frps_service", f"frps 服务（{service}.service）", "fail", f"服务状态为 {state}，未在运行",
+                f"在服务器上执行 systemctl status {service} 排查，或确认「设置 → systemd 服务名」是否正确",
+            ))
+        else:
+            checks.append(self._selftest_item(
+                "frps_service", f"frps 服务（{service}.service）", "fail", "未能读取服务状态",
+                f"确认服务器使用 systemd 且服务名为 {service}",
+            ))
+
+        # 2) frps 监听端口（服务器侧）
+        listen_ports: List[int] = []
+        for line in ss_text.splitlines():
+            if "LISTEN" not in line.upper():
+                continue
+            fields = line.split()
+            if len(fields) < 4:
+                continue
+            m = re.search(r":(\d+)$", fields[3])
+            if m:
+                p = int(m.group(1))
+                if p not in listen_ports:
+                    listen_ports.append(p)
+        bind_port = as_int(eff.get("server_port"), 0) or 0
+        vhost_port = as_int(eff.get("vhost_http_port"), 0) or 0
+        need_ports = [p for p in [bind_port] if p > 0]
+        if vhost_port and vhost_port != bind_port:
+            need_ports.append(vhost_port)
+        missing = [p for p in need_ports if p not in listen_ports]
+        port_list_text = "、".join(str(p) for p in sorted(listen_ports)) if listen_ports else "无"
+        if missing:
+            checks.append(self._selftest_item(
+                "listen_ports", "frps 监听端口", "fail", f"服务器未监听端口：{'、'.join(str(p) for p in missing)}（当前监听：{port_list_text}）",
+                "检查 frps.toml 中 bindPort / vhostHTTPPort 是否与面板设置一致，以及 frps 是否成功启动",
+            ))
+        else:
+            checks.append(self._selftest_item(
+                "listen_ports", "frps 监听端口", "ok", f"服务器正在监听：{port_list_text}",
+            ))
+
+        # 3) frps 配置文件比对（Token / TLS / 端口）
+        if not cfg_path:
+            checks.append(self._selftest_item(
+                "frps_config", "服务器 frps 配置比对", "warn", "未填写 frps 配置文件路径，已跳过 Token / TLS 比对",
+                "在「设置 → 服务器 frps 配置文件路径」填写，例如 /opt/frp/frps.toml",
+            ))
+            return
+        if cfg_exit != 0 or not cfg_text.strip():
+            checks.append(self._selftest_item(
+                "frps_config", "服务器 frps 配置比对", "warn", f"无法读取服务器配置文件 {cfg_path}，已跳过 Token / TLS 比对",
+                "确认路径正确且当前 SSH 用户有读取权限",
+            ))
+            return
+        try:
+            cfg_data = toml_loads(cfg_text)
+        except Exception:
+            cfg_data = {}
+        if not isinstance(cfg_data, dict) or not cfg_data:
+            checks.append(self._selftest_item(
+                "frps_config", "服务器 frps 配置比对", "warn", f"无法解析服务器配置文件 {cfg_path}，已跳过 Token / TLS 比对",
+            ))
+            return
+
+        # 3a) 端口配置
+        port_notes: List[str] = []
+        port_status = "ok"
+        srv_bind = as_int(cfg_data.get("bindPort"))
+        if srv_bind is not None and srv_bind != bind_port:
+            port_status = "fail"
+            port_notes.append(f"服务器 bindPort={srv_bind}，本机 frps 端口={bind_port}")
+        srv_vhost = as_int(cfg_data.get("vhostHTTPPort"))
+        if srv_vhost is not None and vhost_port and srv_vhost != vhost_port:
+            if port_status != "fail":
+                port_status = "warn"
+            port_notes.append(f"服务器 vhostHTTPPort={srv_vhost}，本机 HTTP vhost 端口={vhost_port}")
+        if port_status == "ok":
+            port_notes.append(f"bindPort={bind_port}" + (f"，vhostHTTPPort={srv_vhost}" if srv_vhost is not None else ""))
+        port_hint = ""
+        if port_status == "fail":
+            port_hint = "修改「设置 → frps bindPort」或服务器 frps.toml，使两端端口一致"
+        elif port_status == "warn":
+            port_hint = "修改「设置 → HTTP vhost 端口」与服务器 frps.toml 中 vhostHTTPPort 一致"
+        checks.append(self._selftest_item(
+            "frps_port_cfg", "服务器配置 · 端口", port_status,
+            ("端口一致：" if port_status == "ok" else "端口不一致：") + "；".join(port_notes),
+            port_hint,
+        ))
+
+        # 3b) 认证 Token
+        auth_cfg = cfg_data.get("auth") if isinstance(cfg_data.get("auth"), dict) else {}
+        server_token = str(auth_cfg.get("token") or "")
+        local_token = str(eff.get("auth_token") or "")
+        if server_token:
+            if not local_token:
+                checks.append(self._selftest_item(
+                    "frps_token", "服务器配置 · 认证 Token", "fail", "服务器启用了 Token 认证，但本机未配置 Token",
+                    "在「设置 → 认证 Token」填入与服务器 frps.toml 中 auth.token 相同的值",
+                ))
+            elif hmac.compare_digest(server_token, local_token):
+                checks.append(self._selftest_item("frps_token", "服务器配置 · 认证 Token", "ok", "本机 Token 与服务器一致"))
+            else:
+                checks.append(self._selftest_item(
+                    "frps_token", "服务器配置 · 认证 Token", "fail", "本机 Token 与服务器 frps.toml 中的 auth.token 不一致",
+                    "将「设置 → 认证 Token」改为服务器 frps.toml 中的 auth.token",
+                ))
+        else:
+            if local_token:
+                checks.append(self._selftest_item(
+                    "frps_token", "服务器配置 · 认证 Token", "warn", "服务器 frps.toml 未配置 auth.token，本机配置的 Token 不会被校验",
+                ))
+            else:
+                checks.append(self._selftest_item("frps_token", "服务器配置 · 认证 Token", "ok", "服务器与本机均未配置 Token 认证"))
+
+        # 3c) TLS
+        transport = cfg_data.get("transport") if isinstance(cfg_data.get("transport"), dict) else {}
+        tls_cfg = transport.get("tls") if isinstance(transport.get("tls"), dict) else {}
+        server_force_tls = as_bool(tls_cfg.get("force"), False)
+        local_tls = as_bool(eff.get("tls_enable"), False)
+        if server_force_tls and not local_tls:
+            checks.append(self._selftest_item(
+                "frps_tls", "服务器配置 · TLS", "fail", "服务器强制 TLS（transport.tls.force=true），但本机未启用 TLS",
+                "在「设置」勾选『启用 TLS 传输加密』",
+            ))
+        elif local_tls and server_force_tls:
+            checks.append(self._selftest_item("frps_tls", "服务器配置 · TLS", "ok", "服务器强制 TLS，本机已启用 TLS"))
+        elif local_tls:
+            checks.append(self._selftest_item("frps_tls", "服务器配置 · TLS", "ok", "本机已启用 TLS（服务器未强制，可正常连接）"))
+        else:
+            checks.append(self._selftest_item("frps_tls", "服务器配置 · TLS", "ok", "服务器未强制 TLS，本机未启用 TLS"))
+
+    def server_selftest(self, overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """逐项测通：本机 frpc、公网/控制端口、SSH、frps 服务与配置一致性，以及各隧道链路概况。"""
+        eff = self._selftest_settings(overrides)
+        checks: List[Dict[str, Any]] = []
+
+        # 1) frpc 可执行文件
+        exe_path = self._selftest_frpc_path(eff)
+        if exe_path.exists():
+            checks.append(self._selftest_item("frpc", "本机 frpc 程序", "ok", str(exe_path)))
+        else:
+            checks.append(self._selftest_item(
+                "frpc", "本机 frpc 程序", "fail", f"未找到 frpc 可执行文件：{exe_path}",
+                "在「设置 → frp 运行目录 / frpc 程序名或路径」确认路径",
+            ))
+
+        # 2) frps 控制端口（从本机直连）
+        server_addr = str(eff.get("server_addr") or "").strip()
+        server_port = as_int(eff.get("server_port"), 0) or 0
+        if not server_addr or server_port <= 0:
+            checks.append(self._selftest_item(
+                "control_port", "frps 控制端口", "fail", "服务器地址或 bindPort 未配置",
+                "在「设置 → frpc 连接与认证」填写 frps 服务器地址和 bindPort",
+            ))
+        else:
+            res = self.probe_tcp(server_addr, server_port, timeout=2.0)
+            if res.get("ok"):
+                ms = f"（{res.get('ms')}ms）" if res.get("ms") is not None else ""
+                checks.append(self._selftest_item("control_port", "frps 控制端口", "ok", f"本机 → {server_addr}:{server_port} 可连通{ms}"))
+            else:
+                checks.append(self._selftest_item(
+                    "control_port", "frps 控制端口", "fail", f"本机 → {server_addr}:{server_port} {res.get('detail') or '不可达'}",
+                    "检查服务器 frps 是否运行、云服务器安全组/防火墙是否放行该端口",
+                ))
+
+        # HTTP vhost 端口（与本机控制端口不同时单独测）
+        vhost_port = as_int(eff.get("vhost_http_port"), 0) or 0
+        if server_addr and vhost_port > 0 and vhost_port != server_port:
+            res_v = self.probe_tcp(server_addr, vhost_port, timeout=2.0)
+            if res_v.get("ok"):
+                ms = f"（{res_v.get('ms')}ms）" if res_v.get("ms") is not None else ""
+                checks.append(self._selftest_item("vhost_port", "HTTP vhost 端口", "ok", f"本机 → {server_addr}:{vhost_port} 可连通{ms}"))
+            else:
+                checks.append(self._selftest_item(
+                    "vhost_port", "HTTP vhost 端口", "fail", f"本机 → {server_addr}:{vhost_port} {res_v.get('detail') or '不可达'}",
+                    "HTTP 隧道需要该端口可公网访问，请检查安全组与 frps.toml 中的 vhostHTTPPort",
+                ))
+
+        # 3) SSH + 服务器侧检查
+        self._selftest_ssh_checks(eff, checks)
+
+        # 4) 各隧道链路概况（信息展示，不计入服务器测通通过与否）
+        with self.lock:
+            tunnels = [dict(t) for t in self.tunnels]
+        all_procs = self.list_frpc_processes(fresh=True)
+        if tunnels:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                statuses = list(pool.map(lambda t: self.tunnel_status(t, all_procs, eff), tunnels))
+        else:
+            statuses = []
+        tunnel_items = []
+        for t in statuses:
+            local = t.get("local") or {}
+            pub = t.get("public") or {}
+            ep = t.get("public_endpoint") or {}
+            tunnel_items.append({
+                "name": t.get("name"),
+                "type": t.get("type"),
+                "running": bool(t.get("running")),
+                "local_ok": local.get("ok"),
+                "local_detail": local.get("detail") or "",
+                "public_ok": pub.get("ok"),
+                "public_detail": pub.get("detail") or "",
+                "endpoint": ep.get("display") or "",
+            })
+        tunnel_summary = {
+            "total": len(tunnel_items),
+            "running": sum(1 for x in tunnel_items if x["running"]),
+            "local_ok": sum(1 for x in tunnel_items if x["local_ok"]),
+            "public_ok": sum(1 for x in tunnel_items if x["public_ok"] is True),
+            "public_warn": sum(1 for x in tunnel_items if x["public_ok"] is None),
+        }
+
+        summary = {
+            "pass": sum(1 for c in checks if c["status"] == "ok"),
+            "warn": sum(1 for c in checks if c["status"] == "warn"),
+            "fail": sum(1 for c in checks if c["status"] == "fail"),
+            "skip": sum(1 for c in checks if c["status"] == "skip"),
+        }
+        passed = summary["fail"] == 0 and summary["pass"] > 0
+        if passed and summary["warn"] == 0:
+            message = "测通完成，全部通过"
+        elif passed:
+            message = f"测通完成，{summary['warn']} 项需注意"
+        else:
+            message = f"测通未通过：{summary['fail']} 项失败"
+        return {
+            "ok": True,
+            "passed": passed,
+            "message": message,
+            "summary": summary,
+            "checks": checks,
+            "tunnels": tunnel_items,
+            "tunnel_summary": tunnel_summary,
+            "host": server_addr,
+            "port": server_port,
+            "checked_at": now_iso(),
+        }
 
     def shutdown(self) -> None:
         self._stop_event.set()
@@ -2406,6 +2796,10 @@ class Handler(BaseHTTPRequestHandler):
                 enabled = as_bool(payload.get("enabled"), False)
                 res = mgr.install_autostart() if enabled else mgr.remove_autostart()
                 self._send_json(res, 200 if res.get("ok") else 400)
+                return
+            if method == "POST" and path == "/api/server/test":
+                res = mgr.server_selftest(payload)
+                self._send_json(res, 200)
                 return
             if method == "POST" and path == "/api/server/restart":
                 res = mgr.server_restart()

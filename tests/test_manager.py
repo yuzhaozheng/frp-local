@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -508,6 +509,125 @@ class FrpManagerTests(unittest.TestCase):
         else:
             self.assertEqual(res["code"], "no_credentials")
 
+    def _tcp_listener(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(5)
+        self.addCleanup(srv.close)
+        return srv.getsockname()[1]
+
+    def test_server_selftest_overrides_and_local_checks(self):
+        frp_dir = self.only_fake_frp_dir()
+        mgr = self.new_manager(frp_dir=frp_dir)
+        port = self._tcp_listener()
+        res = mgr.server_selftest({
+            "server_addr": "127.0.0.1", "server_port": port, "public_host": "127.0.0.1",
+            "vhost_http_port": port, "frp_dir": str(frp_dir), "frpc_bin": "frpc",
+            "ssh_host": "", "frps_config": "",
+        })
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["passed"], res["checks"])
+        by_key = {c["key"]: c for c in res["checks"]}
+        self.assertEqual(by_key["control_port"]["status"], "ok")
+        self.assertEqual(by_key["ssh"]["status"], "skip")
+        if self.fake_frpc is not None:
+            self.assertEqual(by_key["frpc"]["status"], "ok")
+        self.assertEqual(res["summary"]["fail"], 0)
+        # 测通时传入的临时值不应写入已保存设置
+        self.assertNotEqual(mgr.settings["server_addr"], "127.0.0.1")
+
+        # 端口未监听时应判定失败
+        tmp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tmp.bind(("127.0.0.1", 0))
+        closed_port = tmp.getsockname()[1]
+        tmp.close()
+        res_fail = mgr.server_selftest({
+            "server_addr": "127.0.0.1", "server_port": closed_port,
+            "frp_dir": str(frp_dir), "frpc_bin": "frpc", "ssh_host": "",
+        })
+        self.assertFalse(res_fail["passed"])
+        fail_map = {c["key"]: c for c in res_fail["checks"]}
+        self.assertEqual(fail_map["control_port"]["status"], "fail")
+
+    def test_server_selftest_ssh_config_checks(self):
+        frp_dir = self.only_fake_frp_dir()
+        mgr = self.new_manager(frp_dir=frp_dir)
+        port = self._tcp_listener()
+
+        class _Channel:
+            def recv_exit_status(self):
+                return 0
+
+        class _Stream:
+            def __init__(self, text=""):
+                self._data = text.encode("utf-8")
+                self.channel = _Channel()
+
+            def read(self):
+                return self._data
+
+            def close(self):
+                pass
+
+        state = {"cfg": f'bindPort = {port}\nauth.method = "token"\nauth.token = "tok-abc-123456"\ntransport.tls.force = true\n'}
+        created = []
+
+        class _FakeClient:
+            def __init__(self):
+                self.connect_kwargs = None
+                created.append(self)
+
+            def set_missing_host_key_policy(self, policy):
+                pass
+
+            def connect(self, **kwargs):
+                self.connect_kwargs = kwargs
+
+            def exec_command(self, command, timeout=None):
+                out = (
+                    "__FRPMGR_SVC__\nactive\n"
+                    "__FRPMGR_SS__\n"
+                    "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n"
+                    f"LISTEN 0      4096         0.0.0.0:{port}      0.0.0.0:*\n"
+                    "__FRPMGR_CFG__\n" + state["cfg"] + "__FRPMGR_CFG_EXIT__0\n"
+                )
+                return _Stream(""), _Stream(out), _Stream("")
+
+            def close(self):
+                pass
+
+        fake_paramiko = type("FakeParamiko", (), {
+            "SSHClient": _FakeClient,
+            "AutoAddPolicy": staticmethod(lambda: object()),
+        })
+        base_overrides = {
+            "server_addr": "127.0.0.1", "server_port": port, "public_host": "127.0.0.1",
+            "vhost_http_port": port, "frp_dir": str(frp_dir), "frpc_bin": "frpc",
+            "auth_token": "tok-abc-123456", "tls_enable": True,
+            "ssh_host": "203.0.113.10", "ssh_port": 22, "ssh_user": "root",
+            "ssh_password": "pw-plain-test", "frps_service": "frps",
+            "frps_config": "/opt/frp/frps.toml",
+        }
+        with mock.patch.object(fm, "_paramiko", fake_paramiko):
+            res = mgr.server_selftest(base_overrides)
+            by_key = {c["key"]: c for c in res["checks"]}
+            self.assertTrue(res["passed"], res["checks"])
+            for key in ("ssh", "frps_service", "listen_ports", "frps_port_cfg", "frps_token", "frps_tls"):
+                self.assertEqual(by_key[key]["status"], "ok", key)
+            self.assertEqual(created[-1].connect_kwargs.get("password"), "pw-plain-test")
+            self.assertNotIn("tok-abc-123456", json.dumps(res, ensure_ascii=False))
+
+            # 配置不一致：Token 不同、TLS 强制但本机未开、bindPort 不同
+            state["cfg"] = f'bindPort = {port + 1}\nauth.token = "other-token"\ntransport.tls.force = true\n'
+            bad_overrides = dict(base_overrides)
+            bad_overrides["tls_enable"] = False
+            res2 = mgr.server_selftest(bad_overrides)
+            by_key2 = {c["key"]: c for c in res2["checks"]}
+            self.assertFalse(res2["passed"])
+            self.assertEqual(by_key2["frps_token"]["status"], "fail")
+            self.assertEqual(by_key2["frps_tls"]["status"], "fail")
+            self.assertEqual(by_key2["frps_port_cfg"]["status"], "fail")
+
     # ------------------------------------------------------------------
 
     def test_access_key_store_and_limiter(self):
@@ -718,6 +838,15 @@ class FrpManagerTests(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertFalse(srv["ok"])
             self.assertIn(srv["code"], ("no_paramiko", "no_credentials"))
+
+            # 服务器测通（未登录 401；登录后返回逐项结果）
+            code, _ = http_call(base, "POST", "/api/server/test", {})
+            self.assertEqual(code, 401)
+            code, test_res = call("POST", "/api/server/test", {})
+            self.assertEqual(code, 200)
+            self.assertTrue(test_res["ok"])
+            self.assertIn("passed", test_res)
+            self.assertIn("control_port", {c["key"] for c in test_res["checks"]})
 
             # 删除
             code, deleted = call("DELETE", "/api/tunnels/" + new_id)
