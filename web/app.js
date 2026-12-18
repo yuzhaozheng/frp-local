@@ -26,6 +26,7 @@
     eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
     eyeOff: '<path d="M9.9 4.24A9.1 9.1 0 0 1 12 4c6.5 0 10 8 10 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M6.61 6.61A18.4 18.4 0 0 0 2 12s3.5 8 10 8a9.7 9.7 0 0 0 5.39-1.61"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><path d="m2 2 20 20"/>',
     plug: '<path d="M9 2v6M15 2v6"/><path d="M6 8h12v3a6 6 0 0 1-6 6 6 6 0 0 1-6-6z"/><path d="M12 17v5"/>',
+    box: '<path d="M21 8l-9-5-9 5v8l9 5 9-5z"/><path d="M3 8l9 5 9-5"/><path d="M12 13v8"/>',
   };
 
   function icon(name) {
@@ -319,10 +320,12 @@
       state.server = r.json;
       state.serverLoadedAt = Date.now();
       renderServer();
+      renderDocker();
     } catch (e) {
       if (!state.authenticated) return;
       state.server = { ok: false, code: 'network', message: e.message || '无法获取服务器状态' };
       renderServer();
+      renderDocker();
     } finally {
       state.serverLoading = false;
       if (btn) btn.classList.remove('spinning');
@@ -350,7 +353,10 @@
     renderAutostartChip();
     renderTunnels();
     renderEnv();
-    if (state.server !== undefined) renderServer();
+    if (state.server !== undefined) {
+      renderServer();
+      renderDocker();
+    }
   }
 
   function renderTicker() {
@@ -593,6 +599,59 @@
         '<button class="btn small ghost" type="button" data-server-act="test">' + icon('plug') + '测通</button>' +
       '</div>' +
       '<div class="server-checked">检查于 ' + esc(fmtTime(s.checked_at)) + (s.cached ? '（缓存）' : '') + '</div>';
+  }
+
+  // ------------------------------------------------------------------
+  // 渲染：服务器 Docker 容器
+  // ------------------------------------------------------------------
+
+  function renderDocker() {
+    const body = $('#docker-body');
+    const sub = $('#docker-sub');
+    if (!body) return;
+    const s = state.server;
+    if (s === undefined || s === null) {
+      if (sub) sub.textContent = 'Docker 容器';
+      body.innerHTML = '<div class="loading-state small"><span class="spinner"></span><p>正在查询 Docker 容器…</p></div>';
+      return;
+    }
+    if (!s.ok) {
+      if (sub) sub.textContent = 'Docker 容器';
+      body.innerHTML = '<div class="docker-empty">' + icon('info') + '<span>连上服务器 SSH 后可查看服务器上的 Docker 容器</span></div>';
+      return;
+    }
+    const d = s.docker || { available: false, reason: 'unknown', message: '未获取到 Docker 信息', containers: [] };
+    if (!d.available) {
+      if (sub) sub.textContent = 'Docker 容器';
+      body.innerHTML = '<div class="docker-empty">' + icon('info') + '<span>' + esc(d.message || '无法读取 Docker 容器') + '</span></div>';
+      return;
+    }
+    const list = d.containers || [];
+    const total = d.total != null ? d.total : list.length;
+    if (sub) sub.textContent = '运行中 ' + (d.running || 0) + ' / 共 ' + total;
+    if (!list.length) {
+      body.innerHTML = '<div class="docker-empty">' + icon('box') + '<span>服务器上还没有 Docker 容器</span></div>';
+      return;
+    }
+    body.innerHTML = '<ul class="docker-list">' + list.map(function (c) {
+      const stateText = String(c.state || '').toLowerCase();
+      const running = stateText === 'running';
+      const cls = running ? 'ok' : (stateText === 'restarting' || stateText === 'paused' ? 'warn' : 'idle');
+      const proj = c.project ? (c.project + (c.service ? ' / ' + c.service : '')) : '';
+      return '<li class="docker-item ' + cls + '">' +
+        '<div class="docker-item-head">' +
+          '<span class="t-dot ' + cls + '"></span>' +
+          '<strong class="docker-name" title="' + esc(c.name) + '">' + esc(c.name) + '</strong>' +
+          '<span class="docker-status" title="' + esc(c.status || c.state) + '">' + esc(c.status || c.state || '') + '</span>' +
+        '</div>' +
+        '<div class="docker-image" title="' + esc(c.image) + '">' + esc(c.image) + '</div>' +
+        (c.ports ? '<div class="docker-ports" title="' + esc(c.ports) + '">' + esc(c.ports) + '</div>' : '') +
+        (proj ? '<div class="docker-meta" title="' + esc(proj) + '">' + esc(proj) + '</div>' : '') +
+        '<div class="docker-item-actions">' +
+          '<button class="btn small ghost" type="button" data-docker-log="' + esc(c.name) + '">' + icon('terminal') + '日志</button>' +
+        '</div>' +
+      '</li>';
+    }).join('') + '</ul>';
   }
 
   // ------------------------------------------------------------------
@@ -1143,6 +1202,59 @@
     loadServerLogs();
   }
 
+  function openDockerLogs(containerName) {
+    const html =
+      '<div class="modal-head">' +
+        '<div><h3 id="modal-title">容器日志 · ' + esc(containerName) + '</h3><p>通过 SSH 读取 docker logs --tail N</p></div>' +
+        '<button class="icon-btn" type="button" data-close-modal aria-label="关闭">' + icon('close') + '</button>' +
+      '</div>' +
+      '<div class="modal-body">' +
+        '<div class="log-meta">' +
+          '<select id="docker-log-lines" class="input" style="width:auto;height:30px;font-size:12px;padding:0 6px">' +
+            '<option value="100">最近 100 行</option><option value="200" selected>最近 200 行</option><option value="500">最近 500 行</option>' +
+          '</select>' +
+          '<button class="btn small primary" type="button" id="docker-log-refresh">' + icon('refresh') + '刷新</button>' +
+          '<span class="spacer"></span>' +
+          '<span id="docker-log-status"></span>' +
+        '</div>' +
+        '<pre class="log-view" id="docker-log-view"><span class="log-empty">正在通过 SSH 读取容器日志…</span></pre>' +
+      '</div>' +
+      '<div class="modal-foot">' +
+        '<span class="server-checked" style="margin-right:auto">docker logs 只显示容器主进程的标准输出 / 错误输出</span>' +
+        '<button class="btn ghost" type="button" data-close-modal>关闭</button>' +
+      '</div>';
+    openModal(html, { name: 'docker-log', size: 'wide' });
+
+    async function loadDockerLogs() {
+      const pre = $('#docker-log-view');
+      const statusEl = $('#docker-log-status');
+      if (!pre) return;
+      const n = $('#docker-log-lines') ? $('#docker-log-lines').value : 200;
+      pre.innerHTML = '<span class="log-empty">正在通过 SSH 读取容器日志…</span>';
+      if (statusEl) statusEl.textContent = '';
+      try {
+        const r = await request('/api/server/docker/logs?name=' + encodeURIComponent(containerName) + '&lines=' + encodeURIComponent(n));
+        if (!$('#docker-log-view')) return;
+        const json = r.json;
+        if (!json.ok) {
+          pre.innerHTML = '<span class="l-e">' + esc(json.message || json.error || '读取容器日志失败') + '</span>';
+          return;
+        }
+        const lines = json.lines || [];
+        pre.innerHTML = renderLogLines(lines, '容器暂无日志输出');
+        pre.scrollTop = pre.scrollHeight;
+        if (statusEl) statusEl.textContent = '共 ' + lines.length + ' 行 · ' + fmtTime(json.checked_at);
+      } catch (e) {
+        if ($('#docker-log-view')) pre.innerHTML = '<span class="l-e">' + esc(e.message || '读取容器日志失败') + '</span>';
+      }
+    }
+    const refreshBtn = $('#docker-log-refresh');
+    if (refreshBtn) refreshBtn.addEventListener('click', loadDockerLogs);
+    const linesSel = $('#docker-log-lines');
+    if (linesSel) linesSel.addEventListener('change', loadDockerLogs);
+    loadDockerLogs();
+  }
+
   // ------------------------------------------------------------------
   // 设置弹窗
   // ------------------------------------------------------------------
@@ -1463,6 +1575,8 @@
     $('#settings-btn').addEventListener('click', function () { openSettings(); });
     $('#autostart-chip').addEventListener('click', toggleManagerAutostart);
     $('#server-refresh-btn').addEventListener('click', function () { loadServer(true); });
+    const dockerRefreshBtn = $('#docker-refresh-btn');
+    if (dockerRefreshBtn) dockerRefreshBtn.addEventListener('click', function () { loadServer(true); });
 
     $$('[data-bulk]').forEach(function (btn) {
       btn.addEventListener('click', function () { bulkAction(btn.dataset.bulk); });
@@ -1500,6 +1614,12 @@
       else if (act === 'fix') openSettings('ssh');
     });
 
+    const dockerPanel = $('#docker-panel');
+    if (dockerPanel) dockerPanel.addEventListener('click', function (e) {
+      const btn = e.target.closest('[data-docker-log]');
+      if (btn) openDockerLogs(btn.dataset.dockerLog);
+    });
+
     document.addEventListener('click', function (e) {
       const copyBtn = e.target.closest('[data-copy]');
       if (copyBtn) {
@@ -1535,6 +1655,8 @@
     $('#refresh-btn').innerHTML = icon('refresh');
     $('#add-btn').innerHTML = icon('plus') + '<span>新增隧道</span>';
     $('#server-refresh-btn').innerHTML = icon('refresh');
+    const dockerRefreshBtnInit = $('#docker-refresh-btn');
+    if (dockerRefreshBtnInit) dockerRefreshBtnInit.innerHTML = icon('refresh');
     $('#logout-btn').innerHTML = icon('logout');
     $('#login-toggle').innerHTML = icon('eye');
     bindEvents();

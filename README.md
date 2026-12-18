@@ -18,7 +18,7 @@ FRP 隧道台是一个轻量的本地 Web 管理面板：它扫描并纳管本�
 1. **观测**：本机有多少条内网穿透、哪些 frpc 在运行、本机目标服务和公网入口是否连通。
 2. **CRUD**：在网页里新增、编辑、删除隧道，启停或重启对应 frpc 进程。
 3. **自启动**：登录 Windows 后自动在后台启动面板，并拉起开启了「自启」的隧道；frpc 异常退出会按退避间隔自动重启。
-4. **服务器观测与测通（可选）**：通过 SSH 查看远端 `frps.service` 状态、内存、监听端口、连接数和 `journalctl` 日志，必要时重启 frps；配置完成后可一键「测通」，逐项校验 frpc 程序、控制端口、SSH、frps 服务与监听端口，并比对服务器 `frps.toml` 与本机的 Token / TLS / 端口配置是否一致。
+4. **服务器观测与测通（可选）**：通过 SSH 查看远端 `frps.service` 状态、内存、监听端口、连接数和 `journalctl` 日志，必要时重启 frps；查看服务器上 Docker 容器列表（状态、镜像、端口映射、Compose 项目）及单个容器日志；配置完成后可一键「测通」，逐项校验 frpc 程序、控制端口、SSH、frps 服务与监听端口，并比对服务器 `frps.toml` 与本机的 Token / TLS / 端口配置是否一致。
 
 它**不做什么**：不转发流量、不修改服务器 frps 配置、不做多用户/角色权限。面板提供单密钥登录，但如果要暴露到公网，仍建议再加 HTTPS 反向代理和 IP 白名单。
 
@@ -134,8 +134,9 @@ frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
 - 前置：本机安装 `paramiko`（`install_deps.bat`），在「设置 → 服务器 SSH 观测」填一次 SSH 密码（或私钥路径）。
 - 密码使用 Windows DPAPI 加密后保存为 `ssh_password_enc`，接口只返回 `ssh_password_set`，不回显明文；面板日志不记录凭据。
 - 展示内容：`systemctl show frps`（ActiveState、SubState、MainPID、启动时间、内存）、`ps`（运行时长、CPU）、`ss -lntp`（frps 监听端口）、`ss -tnp`（连接数）。
-- 日志：`journalctl -u frps --no-pager -n N -o short-iso`，支持按关键词/隧道名筛选。 
+- 日志：`journalctl -u frps --no-pager -n N -o short-iso`，支持按关键词/隧道名筛选。
 - 操作：重启 frps（`systemctl restart frps`，需二次确认；重启期间所有隧道会短暂断开并自动重连）。
+- **Docker 容器观测**：右侧栏「服务器服务」面板通过同一条 SSH 连接执行 `docker ps -a --no-trunc --format '{{json .}}'`，列出服务器上由 Docker 启动的服务：容器名、镜像、状态（`Up 2 hours` / `Exited ...`）、端口映射（自动合并 IPv4/IPv6 重复项）、Compose 项目 / 服务名；运行中的排在前面，标题显示「运行中 x / 共 y」。支持点击容器「日志」按钮查看 `docker logs --tail N`（100/200/500 行）。Docker 未安装、当前 SSH 用户无权限（不在 docker 组）或 daemon 未运行时，面板会给出对应提示而不是报错。仅观测，不提供启停 / 重启容器操作。
 
 ### 5. 链路测通
 
@@ -207,6 +208,7 @@ frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
 | GET / POST | `/api/autostart` | 需要 | 查询 / 开关面板开机自启（`{"enabled": true/false}`） |
 | GET | `/api/server/status?force=1` | 需要 | 服务器 frps 状态（SSH） |
 | GET | `/api/server/logs?lines=200&q=关键词` | 需要 | 服务器 journalctl 日志 |
+| GET | `/api/server/docker/logs?name=容器名&lines=200` | 需要 | 服务器 Docker 容器日志（`docker logs --tail N`） |
 | POST | `/api/server/test` | 需要 | 链路测通（可在请求体中携带未保存的表单设置，如 `server_addr`、`server_port`、`auth_token`、`ssh_*` 等） |
 | POST | `/api/server/restart` | 需要 | 重启服务器 frps（需二次确认） |
 
@@ -234,7 +236,7 @@ frp-manager/
 │  ├─ logs/<id>.log           # 每条隧道的 frpc 日志
 │  └─ manager.log             # 面板自身日志
 ├─ tests/
-│  ├─ test_manager.py         # 15 个单元 / API 集成测试（含访问控制与链路测通）
+│  ├─ test_manager.py         # 18 个单元 / API 集成测试（含访问控制、链路测通与 Docker 观测）
 │  └─ fake_frpc.c             # 测试用假 frpc（Linux 下用 gcc 编译）
 ├─ .gitignore
 └─ README.md
@@ -315,4 +317,4 @@ HTTP 探测超时 1.6 秒、TCP 探测超时 1 秒。上游服务响应慢时会
 python -m unittest discover -s tests -v
 ```
 
-共 15 个测试，在 Linux 沙箱中用 `gcc` 编译 `tests/fake_frpc.c` 作为假 frpc，覆盖：TOML 容错解析、既有配置导入、设置脱敏、CRUD 校验、进程启停/重启、日志分析、旧进程接管、未纳管进程检测、开机自启 VBS、设置更新（token 保持、密码加密解密）、访问密钥存储与登录限速、无凭据服务器状态、链路测通（临时覆盖设置、端口探测、模拟 SSH 下的服务/监听端口/Token/TLS/端口配置校验），以及带登录/登出/改密钥/跨站校验的 HTTP API 全流程。
+共 18 个测试，在 Linux 沙箱中用 `gcc` 编译 `tests/fake_frpc.c` 作为假 frpc，覆盖：TOML 容错解析、既有配置导入、设置脱敏、CRUD 校验、进程启停/重启、日志分析、旧进程接管、未纳管进程检测、开机自启 VBS、设置更新（token 保持、密码加密解密）、访问密钥存储与登录限速、无凭据服务器状态、链路测通（临时覆盖设置、端口探测、模拟 SSH 下的服务/监听端口/Token/TLS/端口配置校验）、Docker 观测（`docker ps` 输出解析 / 端口整理 / Compose 标签 / 未安装与无权限提示 / 容器日志接口），以及带登录/登出/改密钥/跨站校验的 HTTP API 全流程。

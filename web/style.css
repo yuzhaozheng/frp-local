@@ -1043,6 +1043,80 @@ textarea { height: auto; min-height: 68px; padding: 8px 10px; line-height: 1.5; 
 .toast svg { width: 16px; height: 16px; flex: none; margin-top: 2px; }
 .toast.leaving { opacity: 0; transform: translateY(6px); transition: opacity .18s, transform .18s; }
 
+/* ---------- 服务器 Docker 服务 ---------- */
+
+.docker-body { padding: 12px 18px 16px; }
+.docker-empty {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 2px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.docker-empty svg { width: 16px; height: 16px; flex: none; margin-top: 2px; }
+.docker-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+.docker-item {
+  padding: 9px 10px;
+  background: #fff;
+  border: 1px solid var(--line-soft);
+  border-left: 3px solid var(--idle);
+  border-radius: 7px;
+}
+.docker-item.ok { border-left-color: var(--ok); }
+.docker-item.warn { border-left-color: var(--warn); }
+.docker-item-head { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.docker-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.docker-status {
+  flex: none;
+  max-width: 48%;
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.docker-item.ok .docker-status { color: var(--ok); }
+.docker-image {
+  margin-top: 4px;
+  font: 11.5px/1.45 var(--mono);
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.docker-ports {
+  margin-top: 3px;
+  font: 11.5px/1.5 var(--mono);
+  color: var(--ink-2);
+  word-break: break-all;
+}
+.docker-meta {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--accent-deep);
+  word-break: break-all;
+}
+.docker-item-actions { display: flex; justify-content: flex-end; margin-top: 6px; }
+
 /* ---------- 链路测通 ---------- */
 
 .btn .spinner { width: 13px; height: 13px; border-width: 2px; }

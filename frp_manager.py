@@ -36,7 +36,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 APP_NAME = "FRP 隧道控制台"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 DEFAULT_PANEL_PORT = 18765
@@ -1884,6 +1884,95 @@ class Manager:
             return {"ok": False, "code": "refused", "message": "服务器拒绝 SSH 连接：请检查端口与服务状态"}
         return {"ok": False, "code": "ssh_error", "message": f"SSH 连接失败：{text[:200]}"}
 
+    @staticmethod
+    def _clean_docker_ports(raw: str) -> str:
+        seen: List[str] = []
+        for part in str(raw or "").split(","):
+            text = part.strip()
+            if not text:
+                continue
+            text = re.sub(r"^(?:0\.0\.0\.0|\[::\]|::):", "", text)
+            if text not in seen:
+                seen.append(text)
+        return ", ".join(seen)
+
+    def _server_docker_info(self, client) -> Dict[str, Any]:
+        """通过已建立的 SSH 连接读取服务器 Docker 容器列表（docker ps -a）。"""
+        unavailable = {"available": False, "containers": [], "total": 0, "running": 0}
+        try:
+            code, out, err = self._ssh_exec(client, "docker ps -a --no-trunc --format '{{json .}}' 2>&1 || true", timeout=10)
+        except Exception as exc:
+            info = dict(unavailable)
+            info.update({"reason": "error", "message": f"Docker 查询失败：{exc}"[:200]})
+            return info
+        text = (out or "").strip()
+        combined = (text + "\n" + (err or "")).strip()
+        lowered = combined.lower()
+        json_lines = [ln for ln in text.splitlines() if ln.strip().startswith("{")]
+        if not json_lines:
+            if "command not found" in lowered or "no such file or directory" in lowered or "not found" in lowered:
+                info = dict(unavailable)
+                info.update({"reason": "not_installed", "message": "服务器未安装 Docker"})
+                return info
+            if "permission denied" in lowered:
+                info = dict(unavailable)
+                info.update({"reason": "permission", "message": "当前 SSH 用户无权限访问 Docker（改用 root 或加入 docker 组）"})
+                return info
+            if "cannot connect to the docker daemon" in lowered or "is the docker daemon running" in lowered:
+                info = dict(unavailable)
+                info.update({"reason": "daemon_down", "message": "Docker 服务未运行（无法连接 docker daemon）"})
+                return info
+            if code != 0 or combined:
+                info = dict(unavailable)
+                info.update({"reason": "error", "message": ("Docker 查询失败：" + (combined.splitlines()[-1] if combined else "未知错误"))[:200]})
+                return info
+            # docker 正常执行但没有输出（可能是没有容器，或老版本不支持 --format）
+            info = dict(unavailable)
+            info.update({"available": True, "reason": "empty", "message": ""})
+            return info
+
+        containers: List[Dict[str, Any]] = []
+        for line in json_lines:
+            line = line.strip()
+            try:
+                item = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(item, dict):
+                continue
+            labels_raw = str(item.get("Labels") or "")
+            project = ""
+            service_name = ""
+            for part in labels_raw.split(","):
+                if "=" not in part:
+                    continue
+                k, v = part.split("=", 1)
+                key = k.strip()
+                if key == "com.docker.compose.project":
+                    project = v.strip()
+                elif key == "com.docker.compose.service":
+                    service_name = v.strip()
+            state = str(item.get("State") or "").strip().lower()
+            containers.append({
+                "id": str(item.get("ID") or "")[:12],
+                "name": str(item.get("Names") or "").strip(),
+                "image": str(item.get("Image") or "").strip(),
+                "state": state,
+                "status": str(item.get("Status") or "").strip(),
+                "ports": self._clean_docker_ports(str(item.get("Ports") or "")),
+                "project": project,
+                "service": service_name,
+            })
+        containers.sort(key=lambda c: (0 if c.get("state") == "running" else 1, str(c.get("name") or "").lower()))
+        return {
+            "available": True,
+            "reason": "ok",
+            "message": "",
+            "containers": containers,
+            "total": len(containers),
+            "running": sum(1 for c in containers if c.get("state") == "running"),
+        }
+
     def server_status(self, force: bool = False) -> Dict[str, Any]:
         cache_seconds = max(3, as_int(self.settings.get("server_cache_seconds"), 12) or 12)
         with self.lock:
@@ -1948,6 +2037,7 @@ class Manager:
             if pid:
                 _, out4, _ = self._ssh_exec(client, f"ss -tnp 2>/dev/null | grep -c 'pid={pid},' || true", timeout=8)
                 connections = as_int(out4.strip().splitlines()[-1] if out4.strip() else "0", 0) or 0
+            docker_info = self._server_docker_info(client)
             result = {
                 "ok": True,
                 "code": "ok",
@@ -1962,6 +2052,7 @@ class Manager:
                 "cpu": cpu,
                 "ports": sorted(ports),
                 "connections": connections,
+                "docker": docker_info,
                 "host": str(self.settings.get("ssh_host") or ""),
                 "checked_at": now_iso(),
                 "cached": False,
@@ -2005,6 +2096,36 @@ class Manager:
                 "total_fetched": len(all_lines),
                 "keyword": keyword,
                 "service": service,
+                "checked_at": now_iso(),
+            }
+        except Exception as exc:
+            return self._server_error_payload(exc)
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    def server_docker_logs(self, name: str, lines: int = 200) -> Dict[str, Any]:
+        name = str(name or "").strip()
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", name):
+            return {"ok": False, "code": "bad_name", "message": "容器名称不合法"}
+        if _paramiko is None:
+            return self._server_error_payload(RuntimeError("NO_PARAMIKO"))
+        lines = max(20, min(int(lines or 200), 1000))
+        client = None
+        try:
+            client = self._ssh_connect()
+            code, out, err = self._ssh_exec(client, f"docker logs --tail {lines} {shlex.quote(name)} 2>&1", timeout=18)
+            if code != 0:
+                msg_lines = [ln.strip() for ln in (out or err).splitlines() if ln.strip()]
+                return {"ok": False, "code": "docker_error", "message": (msg_lines[-1] if msg_lines else "读取容器日志失败")[:200]}
+            all_lines = [ln.rstrip() for ln in out.splitlines()]
+            return {
+                "ok": True,
+                "name": name,
+                "lines": all_lines[-lines:],
                 "checked_at": now_iso(),
             }
         except Exception as exc:
@@ -2697,6 +2818,11 @@ class Handler(BaseHTTPRequestHandler):
                     lines = as_int((query.get("lines") or ["200"])[0], 200) or 200
                     keyword = (query.get("q") or [""])[0]
                     self._send_json(self.manager.server_logs(lines=lines, keyword=keyword))
+                    return
+                if path == "/api/server/docker/logs":
+                    lines = as_int((query.get("lines") or ["200"])[0], 200) or 200
+                    name = (query.get("name") or [""])[0]
+                    self._send_json(self.manager.server_docker_logs(name=name, lines=lines))
                     return
                 match = re.match(r"^/api/tunnels/([^/]+)/log$", path)
                 if match:

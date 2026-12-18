@@ -516,6 +516,152 @@ class FrpManagerTests(unittest.TestCase):
         self.addCleanup(srv.close)
         return srv.getsockname()[1]
 
+    def _fake_ssh_client(self, handler):
+        class _Channel:
+            def __init__(self, code):
+                self._code = code
+
+            def recv_exit_status(self):
+                return self._code
+
+        class _Stream:
+            def __init__(self, text="", code=0):
+                self._data = text.encode("utf-8")
+                self.channel = _Channel(code)
+
+            def read(self):
+                return self._data
+
+            def close(self):
+                pass
+
+        class _Client:
+            def set_missing_host_key_policy(self, policy):
+                pass
+
+            def connect(self, **kwargs):
+                pass
+
+            def exec_command(self, command, timeout=None):
+                code, out, err = handler(command)
+                return _Stream(""), _Stream(out, code), _Stream(err)
+
+            def close(self):
+                pass
+
+        return _Client()
+
+    def test_docker_ports_clean(self):
+        clean = fm.Manager._clean_docker_ports
+        self.assertEqual(
+            clean("0.0.0.0:15212->9000/tcp, :::15212->9000/tcp"),
+            "15212->9000/tcp",
+        )
+        self.assertEqual(
+            clean("127.0.0.1:8080->80/tcp, [::]:80->80/tcp, 0.0.0.0:53->53/udp"),
+            "127.0.0.1:8080->80/tcp, 80->80/tcp, 53->53/udp",
+        )
+        self.assertEqual(clean(""), "")
+
+    def test_docker_info_parsing_and_errors(self):
+        mgr = self.new_manager()
+        ps_lines = [
+            json.dumps({
+                "ID": "111111111111222222222222", "Names": "redis", "Image": "redis:7",
+                "State": "exited", "Status": "Exited (0) 2 hours ago", "Ports": "", "Labels": "",
+            }),
+            json.dumps({
+                "ID": "aaaaaaaaaaaa333333333333", "Names": "xianyu", "Image": "xianyu:latest",
+                "State": "running", "Status": "Up 2 hours",
+                "Ports": "0.0.0.0:15212->9000/tcp, :::15212->9000/tcp",
+                "Labels": "com.docker.compose.project=xianyu,com.docker.compose.service=backend",
+            }),
+            json.dumps({
+                "ID": "cccccccccccc444444444444", "Names": "nginx", "Image": "nginx:1.25",
+                "State": "running", "Status": "Up 5 minutes",
+                "Ports": "0.0.0.0:80->80/tcp, [::]:80->80/tcp", "Labels": "",
+            }),
+        ]
+        ps_out = "\n".join(ps_lines) + "\n"
+        client = self._fake_ssh_client(lambda cmd: (0, ps_out, ""))
+        info = mgr._server_docker_info(client)
+        self.assertTrue(info["available"])
+        self.assertEqual(info["total"], 3)
+        self.assertEqual(info["running"], 2)
+        names = [c["name"] for c in info["containers"]]
+        self.assertEqual(names[0], "nginx")  # 运行中优先，按名称排序
+        self.assertEqual(names[1], "xianyu")
+        self.assertEqual(names[2], "redis")
+        xianyu = next(c for c in info["containers"] if c["name"] == "xianyu")
+        self.assertEqual(xianyu["id"], "aaaaaaaaaaaa")
+        self.assertEqual(xianyu["ports"], "15212->9000/tcp")
+        self.assertEqual(xianyu["project"], "xianyu")
+        self.assertEqual(xianyu["service"], "backend")
+        self.assertEqual(xianyu["state"], "running")
+        self.assertEqual(xianyu["status"], "Up 2 hours")
+
+        # 空列表
+        empty = mgr._server_docker_info(self._fake_ssh_client(lambda cmd: (0, "", "")))
+        self.assertTrue(empty["available"])
+        self.assertEqual(empty["total"], 0)
+
+        # docker 未安装
+        missing = mgr._server_docker_info(self._fake_ssh_client(
+            lambda cmd: (0, "/bin/sh: line 1: docker: command not found\n", "")))
+        self.assertFalse(missing["available"])
+        self.assertEqual(missing["reason"], "not_installed")
+
+        # 无权限
+        denied = mgr._server_docker_info(self._fake_ssh_client(
+            lambda cmd: (0, "permission denied while trying to connect to the Docker daemon socket\n", "")))
+        self.assertFalse(denied["available"])
+        self.assertEqual(denied["reason"], "permission")
+
+        # daemon 未运行
+        down = mgr._server_docker_info(self._fake_ssh_client(
+            lambda cmd: (0, "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n", "")))
+        self.assertFalse(down["available"])
+        self.assertEqual(down["reason"], "daemon_down")
+
+        # 带 warning 但仍有 JSON 时应正常解析
+        warned = mgr._server_docker_info(self._fake_ssh_client(
+            lambda cmd: (0, "WARNING: something deprecated\n" + ps_out, "")))
+        self.assertTrue(warned["available"])
+        self.assertEqual(warned["total"], 3)
+
+    def test_server_docker_logs(self):
+        mgr = self.new_manager()
+        bad = mgr.server_docker_logs("bad;rm -rf /", 100)
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["code"], "bad_name")
+
+        mgr.update_settings({
+            "ssh_host": "203.0.113.10", "ssh_port": 22, "ssh_user": "root",
+            "ssh_password": "pw-docker-test", "frps_service": "frps",
+        })
+        commands = []
+
+        def handler(cmd):
+            commands.append(cmd)
+            if "NoSuch" in cmd:
+                return 1, "Error response from daemon: No such container: NoSuch\n", ""
+            return 0, "line1\nline2\nline3\n", ""
+
+        fake_paramiko = type("FakeParamiko", (), {
+            "SSHClient": lambda: self._fake_ssh_client(handler),
+            "AutoAddPolicy": staticmethod(lambda: object()),
+        })
+        with mock.patch.object(fm, "_paramiko", fake_paramiko):
+            res = mgr.server_docker_logs("xianyu", 100)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["lines"], ["line1", "line2", "line3"])
+            self.assertTrue(any("docker logs --tail 100 xianyu" in c for c in commands))
+
+            missing = mgr.server_docker_logs("NoSuch", 100)
+            self.assertFalse(missing["ok"])
+            self.assertEqual(missing["code"], "docker_error")
+            self.assertIn("No such container", missing["message"])
+
     def test_server_selftest_overrides_and_local_checks(self):
         frp_dir = self.only_fake_frp_dir()
         mgr = self.new_manager(frp_dir=frp_dir)
@@ -847,6 +993,14 @@ class FrpManagerTests(unittest.TestCase):
             self.assertTrue(test_res["ok"])
             self.assertIn("passed", test_res)
             self.assertIn("control_port", {c["key"] for c in test_res["checks"]})
+
+            # Docker 容器日志接口（未登录 401；登录后无 SSH 凭据时返回结构化错误）
+            code, _ = http_call(base, "GET", "/api/server/docker/logs?name=xianyu&lines=50")
+            self.assertEqual(code, 401)
+            code, dlog = call("GET", "/api/server/docker/logs?name=xianyu&lines=50")
+            self.assertEqual(code, 200)
+            self.assertFalse(dlog["ok"])
+            self.assertIn(dlog.get("code"), ("no_paramiko", "no_credentials"))
 
             # 删除
             code, deleted = call("DELETE", "/api/tunnels/" + new_id)
