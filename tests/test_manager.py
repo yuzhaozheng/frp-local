@@ -3,6 +3,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -551,6 +552,235 @@ class FrpManagerTests(unittest.TestCase):
 
         return _Client()
 
+    def _free_port(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        return port
+
+    def _http_server_command(self, port):
+        if os.name == "nt":
+            return f'"{sys.executable}" -m http.server {port} --bind 127.0.0.1'
+        return f"{shlex.quote(sys.executable)} -m http.server {port} --bind 127.0.0.1"
+
+    def _wait_project_port(self, mgr, project_id, timeout=4.0):
+        deadline = time.time() + timeout
+        status = None
+        while time.time() < deadline:
+            status = mgr.project_status(mgr._find_project(project_id))
+            if status.get("port_ok"):
+                return status
+            time.sleep(0.1)
+        return status
+
+    def test_project_crud_validation_and_persistence(self):
+        mgr = self.new_manager()
+        bad = mgr.create_project({"name": "", "work_dir": "", "command": "", "port": "abc"})
+        self.assertFalse(bad["ok"])
+        joined = " ".join(bad["errors"])
+        for needle in ("项目名称", "工作目录", "启动命令", "端口"):
+            self.assertIn(needle, joined)
+
+        bad2 = mgr.create_project({"name": "p1", "work_dir": str(self.base), "command": "echo\nhi", "port": 70000})
+        self.assertFalse(bad2["ok"])
+        self.assertIn("一行", bad2["error"])
+        self.assertIn("端口", bad2["error"])
+
+        res = mgr.create_project({
+            "name": "p1", "work_dir": str(self.base), "command": "echo hi",
+            "port": 19001, "note": "n", "auto_start": True,
+        })
+        self.assertTrue(res["ok"], res)
+        proj = res["project"]
+        self.assertEqual(proj["port"], 19001)
+        self.assertTrue(proj["auto_start"])
+
+        dup = mgr.create_project({"name": "p1", "work_dir": str(self.base), "command": "echo hi"})
+        self.assertFalse(dup["ok"])
+        self.assertIn("已存在", dup["error"])
+        dup_port = mgr.create_project({"name": "p2", "work_dir": str(self.base), "command": "echo hi", "port": 19001})
+        self.assertFalse(dup_port["ok"])
+        self.assertIn("已被项目", dup_port["error"])
+
+        res2 = mgr.create_project({"name": "p2", "work_dir": str(self.base), "command": "echo hi", "port": ""})
+        self.assertTrue(res2["ok"])
+        self.assertIsNone(res2["project"]["port"])
+
+        upd = mgr.update_project(proj["id"], {
+            "name": "p1", "work_dir": str(self.base), "command": "echo bye",
+            "port": "", "auto_start": False,
+        })
+        self.assertTrue(upd["ok"], upd)
+        self.assertIsNone(upd["project"]["port"])
+        self.assertEqual(upd["project"]["command"], "echo bye")
+        self.assertEqual(upd["project"]["created_at"], proj["created_at"])
+
+        auto = mgr.set_project_autostart(proj["id"], True)
+        self.assertTrue(auto["ok"])
+        self.assertTrue(auto["project"]["auto_start"])
+
+        saved = json.loads((self.data_dir / "projects.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(saved["projects"]), 2)
+        mgr2 = self.new_manager()
+        self.assertEqual([x["name"] for x in mgr2.projects], ["p1", "p2"])
+        self.assertTrue(mgr2._find_project(proj["id"])["auto_start"])
+
+        log = mgr.read_project_log(proj["id"], 50)
+        self.assertTrue(log["ok"])
+        self.assertFalse(log["exists"])
+        self.assertEqual(log["lines"], [])
+
+        dele = mgr.delete_project(proj["id"])
+        self.assertTrue(dele["ok"])
+        self.assertIsNone(mgr._find_project(proj["id"]))
+        self.assertEqual(len(mgr.projects), 1)
+
+    def test_project_process_lifecycle(self):
+        mgr = self.new_manager()
+        port = self._free_port()
+        res = mgr.create_project({
+            "name": "web", "work_dir": str(self.base),
+            "command": self._http_server_command(port), "port": port,
+        })
+        self.assertTrue(res["ok"], res)
+        pid = res["project"]["id"]
+
+        start = mgr.start_project(pid)
+        self.assertTrue(start["ok"], start)
+        self.assertIsInstance(start.get("pid"), int)
+        status = self._wait_project_port(mgr, pid)
+        self.assertTrue(status["managed"])
+        self.assertTrue(status["port_ok"])
+        self.assertEqual(status["state"], "running")
+        self.assertEqual(status["pid"], start["pid"])
+
+        again = mgr.start_project(pid)
+        self.assertTrue(again["ok"])
+        self.assertTrue(again.get("already_running"))
+
+        log = mgr.read_project_log(pid, 100)
+        self.assertTrue(log["exists"])
+        self.assertTrue(any("启动「web」" in ln for ln in log["lines"]))
+
+        # 面板重启后通过 project_pids.json 接管存活进程
+        mgr2 = self.new_manager()
+        adopted = mgr2.project_status(mgr2._find_project(pid))
+        self.assertTrue(adopted["managed"])
+        self.assertTrue(adopted["port_ok"])
+
+        restarted = mgr.restart_project(pid)
+        self.assertTrue(restarted["ok"], restarted)
+        status2 = self._wait_project_port(mgr, pid)
+        self.assertTrue(status2["managed"])
+        self.assertTrue(status2["port_ok"])
+        self.assertNotEqual(status2["pid"], start["pid"])
+
+        # 由新面板进程停止（模拟接管后停止）
+        mgr3 = self.new_manager()
+        stop = mgr3.stop_project(pid)
+        self.assertTrue(stop["ok"], stop)
+        self.assertTrue(stop.get("pids"))
+        if pid in mgr._project_popen:
+            try:
+                mgr._project_popen[pid].poll()
+            except Exception:
+                pass
+        deadline = time.time() + 3
+        while time.time() < deadline and self._project_port_open(port):
+            time.sleep(0.1)
+        self.assertFalse(self._project_port_open(port))
+        pids_data = json.loads((self.data_dir / "project_pids.json").read_text(encoding="utf-8"))
+        self.assertNotIn(pid, pids_data["pids"])
+        status3 = mgr3.project_status(mgr3._find_project(pid))
+        self.assertFalse(status3["active"])
+        self.assertEqual(status3["state"], "stopped")
+        self.assertTrue(mgr.delete_project(pid)["ok"])
+
+    @staticmethod
+    def _project_port_open(port):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(0.3)
+        try:
+            sock.connect(("127.0.0.1", port))
+            return True
+        except Exception:
+            return False
+        finally:
+            sock.close()
+
+    def test_project_failures_and_external_port(self):
+        mgr = self.new_manager()
+        script = self.base / "exit3.py"
+        script.write_text("print('boom')\nimport sys\nsys.exit(3)\n", encoding="utf-8")
+        if os.name == "nt":
+            cmd = f'"{sys.executable}" "{script}"'
+        else:
+            cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+        res = mgr.create_project({"name": "bad", "work_dir": str(self.base), "command": cmd})
+        self.assertTrue(res["ok"])
+        bad_id = res["project"]["id"]
+        start = mgr.start_project(bad_id)
+        self.assertFalse(start["ok"])
+        self.assertIn("立即退出", start["error"])
+        self.assertIn("boom", start["error"])
+        self.assertFalse(mgr.project_status(mgr._find_project(bad_id))["active"])
+
+        missing = mgr.create_project({"name": "nodir", "work_dir": str(self.base / "nope"), "command": "echo hi"})
+        self.assertTrue(missing["ok"])
+        start2 = mgr.start_project(missing["project"]["id"])
+        self.assertFalse(start2["ok"])
+        self.assertIn("工作目录不存在", start2["error"])
+
+        # 外部监听端口：识别为 external，不重复启动，也不允许面板停止外部进程
+        port = self._free_port()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", port))
+        srv.listen(5)
+        self.addCleanup(srv.close)
+        ext = mgr.create_project({"name": "ext", "work_dir": str(self.base), "command": "echo hi", "port": port})
+        self.assertTrue(ext["ok"])
+        ext_id = ext["project"]["id"]
+        st = mgr.project_status(mgr._find_project(ext_id))
+        self.assertEqual(st["state"], "external")
+        self.assertTrue(st["external"])
+        s = mgr.start_project(ext_id)
+        self.assertFalse(s["ok"])
+        self.assertIn("已被其他程序占用", s["error"])
+        stp = mgr.stop_project(ext_id)
+        self.assertFalse(stp["ok"])
+        self.assertIn("无法停止", stp["error"])
+
+    def test_project_autostart_supervisor(self):
+        mgr = self.new_manager(frp_dir=self.only_fake_frp_dir())
+        port = self._free_port()
+        res = mgr.create_project({
+            "name": "auto", "work_dir": str(self.base),
+            "command": self._http_server_command(port), "port": port, "auto_start": True,
+        })
+        self.assertTrue(res["ok"], res)
+        pid = res["project"]["id"]
+
+        mgr._supervisor_tick()
+        status = self._wait_project_port(mgr, pid, timeout=5.0)
+        self.assertTrue(status["managed"], status)
+        self.assertTrue(status["port_ok"], status)
+
+        # 手动停止后进入抑制，守护进程不会立刻重新拉起
+        stop = mgr.stop_project(pid)
+        self.assertTrue(stop["ok"], stop)
+        self.assertIn(pid, mgr.suppress_project_auto)
+        mgr._supervisor_tick()
+        time.sleep(0.3)
+        self.assertFalse(mgr.project_status(mgr._find_project(pid))["active"])
+
+        # 手动启动解除抑制，结束后清理
+        again = mgr.start_project(pid)
+        self.assertTrue(again["ok"], again)
+        self.assertNotIn(pid, mgr.suppress_project_auto)
+        self._wait_project_port(mgr, pid)
+        self.assertTrue(mgr.delete_project(pid)["ok"])
+
     def test_docker_ports_clean(self):
         clean = fm.Manager._clean_docker_ports
         self.assertEqual(
@@ -1001,6 +1231,38 @@ class FrpManagerTests(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertFalse(dlog["ok"])
             self.assertIn(dlog.get("code"), ("no_paramiko", "no_credentials"))
+
+            # 本机项目接口：未登录 401；登录后可增删改查、自启与日志
+            code, _ = http_call(base, "POST", "/api/projects", {"name": "x"})
+            self.assertEqual(code, 401)
+            code, pres = call("POST", "/api/projects", {
+                "name": "api-proj", "work_dir": str(self.base), "command": "echo hi",
+                "port": 19981, "auto_start": False, "note": "api",
+            })
+            self.assertEqual(code, 200, pres)
+            self.assertTrue(pres["ok"])
+            proj_id = pres["project"]["id"]
+            code, plist = call("GET", "/api/projects")
+            self.assertEqual(code, 200)
+            self.assertIn("api-proj", [p["name"] for p in plist["projects"]])
+            code, full_state = call("GET", "/api/state")
+            self.assertIn("projects", full_state)
+            self.assertTrue(any(p["id"] == proj_id for p in full_state["projects"]))
+            code, pupd = call("PUT", "/api/projects/" + proj_id, {
+                "name": "api-proj", "work_dir": str(self.base), "command": "echo bye",
+                "port": "", "auto_start": True,
+            })
+            self.assertEqual(code, 200, pupd)
+            self.assertTrue(pupd["ok"])
+            code, pauto = call("POST", "/api/projects/" + proj_id + "/autostart", {"enabled": False})
+            self.assertEqual(code, 200)
+            self.assertFalse(pauto["project"]["auto_start"])
+            code, plog = call("GET", "/api/projects/" + proj_id + "/log?lines=20")
+            self.assertEqual(code, 200)
+            self.assertTrue(plog["ok"])
+            code, pdel = call("DELETE", "/api/projects/" + proj_id)
+            self.assertEqual(code, 200)
+            self.assertTrue(pdel["ok"])
 
             # 删除
             code, deleted = call("DELETE", "/api/tunnels/" + new_id)

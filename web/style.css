@@ -1045,6 +1045,105 @@ textarea { height: auto; min-height: 68px; padding: 8px 10px; line-height: 1.5; 
 .toast svg { width: 16px; height: 16px; flex: none; margin-top: 2px; }
 .toast.leaving { opacity: 0; transform: translateY(6px); transition: opacity .18s, transform .18s; }
 
+/* ---------- 本机项目 ---------- */
+
+.project-list { min-height: 80px; }
+.project-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(190px, .95fr) minmax(0, 1.35fr) auto;
+  gap: 16px;
+  align-items: center;
+  padding: 14px 20px 14px 24px;
+  border-bottom: 1px solid var(--line-soft);
+  transition: background .15s;
+}
+.project-row:last-child { border-bottom: 0; }
+.project-row::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 4px;
+  border-radius: 0 3px 3px 0;
+  background: var(--line);
+  transition: background .2s;
+}
+.project-row.running::before { background: var(--ok); }
+.project-row.warn::before { background: var(--warn); }
+.project-row:hover { background: #f3f8f8; }
+.project-id { min-width: 0; }
+.project-title { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.project-title h3 {
+  font: 600 17px/1.25 var(--display);
+  letter-spacing: .015em;
+  word-break: break-word;
+}
+.project-row.running .state-dot { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+.project-row.warn .state-dot { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+.project-chip {
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface-3);
+  color: var(--muted);
+}
+.project-chip.running { background: var(--ok-soft); color: var(--ok); }
+.project-chip.warn { background: var(--warn-soft); color: var(--warn); }
+.project-note {
+  margin-top: 5px;
+  font-size: 12.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+  font: 11.5px/1.3 var(--mono);
+  color: var(--ink-2);
+}
+.project-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 11px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: #fff;
+}
+.project-cmd {
+  font: 12.5px/1.45 var(--mono);
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-dir {
+  font: 11.5px/1.4 var(--mono);
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 292px;
+}
+.project-actions .btn { height: 30px; padding: 0 11px; font-size: 12.5px; }
+.project-empty { padding: 26px 16px; }
+
 /* ---------- 服务器 Docker 服务（全宽卡片区） ---------- */
 
 .docker-body { padding: 16px 22px 20px; }
@@ -1345,6 +1444,8 @@ textarea { height: auto; min-height: 68px; padding: 8px 10px; line-height: 1.5; 
 
 @media (max-width: 960px) {
   .tunnel-row { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .project-row { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .project-actions { justify-content: flex-start; max-width: none; }
   .row-actions { justify-content: flex-start; max-width: none; }
   .link { max-width: 560px; }
   .rail { grid-template-columns: minmax(0, 1fr); }
@@ -1361,6 +1462,7 @@ textarea { height: auto; min-height: 68px; padding: 8px 10px; line-height: 1.5; 
   .panel-head { flex-direction: column; align-items: flex-start; }
   .bulk-actions { justify-content: flex-start; }
   .tunnel-row { padding: 15px 14px 15px 20px; }
+  .project-row { padding: 14px 14px 14px 20px; }
   .link { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .cable { height: 24px; width: 56px; margin-left: 22px; transform: rotate(90deg); transform-origin: center; }
   .cable .wire { min-width: 20px; }

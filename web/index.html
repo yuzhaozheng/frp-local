@@ -100,6 +100,25 @@
     </div>
   </section>
 
+  <section class="panel project-panel" id="project-panel" aria-labelledby="projects-title">
+    <div class="panel-head">
+      <div class="panel-heading">
+        <h2 id="projects-title">本机项目</h2>
+        <p id="project-sub">本机程序与服务的启动管理</p>
+      </div>
+      <button id="add-project-btn" class="btn accent small" type="button"></button>
+    </div>
+    <div id="project-list" class="project-list" aria-live="polite">
+      <div class="loading-state small"><span class="spinner"></span><p>正在读取项目…</p></div>
+    </div>
+    <div class="panel-foot">
+      <span class="legend"><i class="t-dot ok"></i>运行中</span>
+      <span class="legend"><i class="t-dot warn"></i>启动中 / 外部占用</span>
+      <span class="legend"><i class="t-dot idle"></i>已停止</span>
+      <span class="legend-note">程序输出写入 data/logs/projects</span>
+    </div>
+  </section>
+
   <section class="panel docker-panel" id="docker-panel" aria-labelledby="docker-title">
     <div class="panel-head compact">
       <div class="panel-heading">

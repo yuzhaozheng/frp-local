@@ -13,12 +13,13 @@ FRP 隧道台是一个轻量的本地 Web 管理面板：它扫描并纳管本�
 - 核心只依赖 Python 3.8+ 标准库；SSH 服务器观测为可选功能，需要 `paramiko`。
 - 新增 TCP/UDP 隧道的公网端口需要自行在云服务器安全组/防火墙放行；HTTP 隧道复用 vhost 端口。
 
-它解决四个问题：
+它解决五个问题：
 
 1. **观测**：本机有多少条内网穿透、哪些 frpc 在运行、本机目标服务和公网入口是否连通。
 2. **CRUD**：在网页里新增、编辑、删除隧道，启停或重启对应 frpc 进程。
-3. **自启动**：登录 Windows 后自动在后台启动面板，并拉起开启了「自启」的隧道；frpc 异常退出会按退避间隔自动重启。
-4. **服务器观测与测通（可选）**：通过 SSH 查看远端 `frps.service` 状态、内存、监听端口、连接数和 `journalctl` 日志，必要时重启 frps；查看服务器上 Docker 容器列表（状态、镜像、端口映射、Compose 项目）及单个容器日志；配置完成后可一键「测通」，逐项校验 frpc 程序、控制端口、SSH、frps 服务与监听端口，并比对服务器 `frps.toml` 与本机的 Token / TLS / 端口配置是否一致。
+3. **本机项目管理**：登记隧道本机端指向的程序或服务（启动命令、工作目录、可选端口），由面板启动 / 停止 / 重启、查看日志和按自启开关自动拉起。
+4. **自启动**：登录 Windows 后自动在后台启动面板，并拉起开启了「自启」的隧道和本机项目；异常退出会按退避间隔自动重启。
+5. **服务器观测与测通（可选）**：通过 SSH 查看远端 `frps.service` 状态、内存、监听端口、连接数和 `journalctl` 日志，必要时重启 frps；查看服务器上 Docker 容器列表（状态、镜像、端口映射、Compose 项目）及单个容器日志；配置完成后可一键「测通」，逐项校验 frpc 程序、控制端口、SSH、frps 服务与监听端口，并比对服务器 `frps.toml` 与本机的 Token / TLS / 端口配置是否一致。
 
 它**不做什么**：不转发流量、不修改服务器 frps 配置、不做多用户/角色权限。面板提供单密钥登录，但如果要暴露到公网，仍建议再加 HTTPS 反向代理和 IP 白名单。
 
@@ -33,6 +34,9 @@ frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
    ├── data/config.json         面板设置 + 隧道定义
    ├── data/configs/<id>.toml   为每条隧道生成的 frpc 配置
    ├── data/logs/<id>.log       每条隧道的 frpc 日志
+   ├── data/projects.json       本机项目定义（启动命令 / 工作目录 / 端口）
+   ├── data/project_pids.json   面板启动的项目进程 PID（重启后接管用）
+   ├── data/logs/projects/<id>.log  项目程序标准输出 / 错误输出
    ├── data/manager.log         面板自身日志
    │
    ├── 本机 frpc.exe × N  ──TLS──►  frps（你的服务器）  ──►  公网入口
@@ -156,6 +160,25 @@ frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
 
 测通结果在弹窗内以清单展示：每项包含状态、详情与修复提示；顶部汇总通过 / 注意 / 未通过 / 跳过数量；服务器面板测通可点「重新测通」。
 
+### 6. 本机项目管理
+
+- 入口：左侧主栏「**本机项目**」面板（「隧道链路」与「服务器服务」之间），右上角「新增项目」。
+- 每条项目字段：`name`、`work_dir`（工作目录）、`command`（启动命令，单行，最长 500 字）、`port`（可选，本机端口）、`auto_start`、`note`。
+  - 名称和端口均不可与已有项目重复；命令和工作目录不能为空。
+  - `port` 留空表示不检测端口；填写后由面板探测 `127.0.0.1:port` 是否可连通，用于判断就绪状态，并自动显示本机端口相同的隧道为「→ 隧道名」。
+- 启动：在当前用户权限下通过系统 shell 隐藏窗口执行（Windows 为 `cmd.exe /c`，Linux 为 `/bin/sh -c`），工作目录为 `work_dir`；标准输出和错误输出追加写入 `data/logs/projects/<id>.log`，启动后等待 0.8 秒，若进程立即退出会返回退出码和日志末尾几行。
+- 状态：
+  - **运行中**：面板托管的 PID 存活，且端口（若配置）可连通；
+  - **启动中**：PID 存活但端口尚未监听；
+  - **外部占用**：没有面板托管的 PID，但端口已被本机其他程序监听（不自动启动、不重复启动，也不能由面板停止）；
+  - **已停止**：以上都不满足。
+- 停止：Windows 用 `taskkill /PID <pid> /T /F` 结束进程树；Linux 杀整个进程组；手动停止后本次面板运行期间不会被自启逻辑拉起。
+- 重启：先停止再启动。编辑运行中的项目并勾选「保存后立即重启」也会重启。
+- 面板重启：不主动结束项目进程；重开后通过 `data/project_pids.json` 接管的 PID 存活状态继续识别（与 frpc 隧道一致）。删除项目只停止面板托管的进程，日志保留。
+- 自启：开启后由守护线程按 3 / 10 / 30 / 60 / 120 秒退避重试自动拉起；端口已被外部程序占用时跳过。
+- 日志弹窗：每 2.5 秒刷新，可选最近 100 / 200 / 500 行。
+- 注意：请填写前台长期运行的命令（如 `python app.py`、`.\run.bat`）；`start xxx` 这类立即返回 shell 的写法进程 PID 会立刻消失，此时只能靠端口探测判断「外部占用」。
+
 ## 六、核心流程
 
 ### 登录与会话
@@ -204,6 +227,13 @@ frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
 | POST | `/api/tunnels/<id>/autostart` | 需要 | `{"enabled": true/false}` 设置单条隧道自启 |
 | GET | `/api/tunnels/<id>/log?lines=200` | 需要 | 读取隧道日志末尾 N 行 |
 | POST | `/api/bulk` | 需要 | `{"action": "start"｜"stop"｜"restart"}` |
+| GET / POST | `/api/projects` | 需要 | 项目列表（含状态）/ 新增项目（`start_now` 可选） |
+| PUT / DELETE | `/api/projects/<id>` | 需要 | 编辑项目（`restart` 可选）/ 删除项目（先停止面板启动的进程） |
+| POST | `/api/projects/<id>/start` | 需要 | 启动项目 |
+| POST | `/api/projects/<id>/stop` | 需要 | 停止项目（之后抑制自启自动拉起） |
+| POST | `/api/projects/<id>/restart` | 需要 | 重启项目 |
+| POST | `/api/projects/<id>/autostart` | 需要 | `{"enabled": true/false}` 设置项目自启 |
+| GET | `/api/projects/<id>/log?lines=200` | 需要 | 读取项目日志末尾 N 行 |
 | GET / PUT | `/api/settings` | 需要 | 读取（脱敏）/ 更新全局设置 |
 | GET / POST | `/api/autostart` | 需要 | 查询 / 开关面板开机自启（`{"enabled": true/false}`） |
 | GET | `/api/server/status?force=1` | 需要 | 服务器 frps 状态（SSH） |
@@ -232,11 +262,14 @@ frp-manager/
 │  ├─ access_key.json         # 访问密钥 PBKDF2 哈希 + 盐（不存明文）
 │  ├─ access_key_initial.txt  # 仅自动生成密钥时存在，修改密钥后删除
 │  ├─ config.json             # 面板设置 + 隧道定义（含 frps token、DPAPI 加密的 SSH 密码）
+│  ├─ projects.json           # 本机项目定义（启动命令 / 工作目录 / 端口）
+│  ├─ project_pids.json       # 面板启动的项目 PID（重启后接管）
 │  ├─ configs/<id>.toml       # 面板生成的 frpc 配置
 │  ├─ logs/<id>.log           # 每条隧道的 frpc 日志
+│  ├─ logs/projects/<id>.log  # 本机项目程序输出
 │  └─ manager.log             # 面板自身日志
 ├─ tests/
-│  ├─ test_manager.py         # 18 个单元 / API 集成测试（含访问控制、链路测通与 Docker 观测）
+│  ├─ test_manager.py         # 22 个单元 / API 集成测试（含访问控制、链路测通、Docker 观测与本机项目管理）
 │  └─ fake_frpc.c             # 测试用假 frpc（Linux 下用 gcc 编译）
 ├─ .gitignore
 └─ README.md
@@ -263,6 +296,7 @@ python frp_manager.py [--port 18765] [--host 127.0.0.1] [--frp-dir <frpc.exe 所
 
 - 面板提供单密钥登录，但**不是多用户系统**；访问密钥一旦泄露，对方即可控制面板。请使用足够复杂的密钥并定期更换。
 - 如需把面板通过 frp 暴露到公网，建议：使用 HTTPS 反向代理、限制来源 IP，或在云安全组做白名单；不要长期用明文 HTTP 直接暴露在公网。
+- 本机项目的启动命令以当前 Windows 用户权限通过系统 shell 执行（面板登录后即可配置 / 运行任意命令），请妥善保管访问密钥；不要把含密码或 token 的命令写入 `data/projects.json` 或日志。
 - `data/config.json` 含 frps `auth.token`，与 frpc 的 TOML 同级敏感，不要提交、外发或上传。
 - SSH 密码在 Windows 上经 DPAPI 加密，仅当前 Windows 用户可解密；接口不会回显明文；`data/manager.log` 不记录 token、密码或访问密钥明文（仅首次自动生成的初始密钥会记录一次，修改密钥后请删除该日志中的历史记录或直接更换密钥）。
 - `.gitignore` 已忽略 `data/`、`__pycache__/`、`*.pyc`、`*.tmp`。
@@ -317,4 +351,4 @@ HTTP 探测超时 1.6 秒、TCP 探测超时 1 秒。上游服务响应慢时会
 python -m unittest discover -s tests -v
 ```
 
-共 18 个测试，在 Linux 沙箱中用 `gcc` 编译 `tests/fake_frpc.c` 作为假 frpc，覆盖：TOML 容错解析、既有配置导入、设置脱敏、CRUD 校验、进程启停/重启、日志分析、旧进程接管、未纳管进程检测、开机自启 VBS、设置更新（token 保持、密码加密解密）、访问密钥存储与登录限速、无凭据服务器状态、链路测通（临时覆盖设置、端口探测、模拟 SSH 下的服务/监听端口/Token/TLS/端口配置校验）、Docker 观测（`docker ps` 输出解析 / 端口整理 / Compose 标签 / 未安装与无权限提示 / 容器日志接口），以及带登录/登出/改密钥/跨站校验的 HTTP API 全流程。
+共 22 个测试，在 Linux 沙箱中用 `gcc` 编译 `tests/fake_frpc.c` 作为假 frpc，覆盖：TOML 容错解析、既有配置导入、设置脱敏、CRUD 校验、进程启停/重启、日志分析、旧进程接管、未纳管进程检测、开机自启 VBS、设置更新（token 保持、密码加密解密）、访问密钥存储与登录限速、无凭据服务器状态、链路测通（临时覆盖设置、端口探测、模拟 SSH 下的服务/监听端口/Token/TLS/端口配置校验）、Docker 观测（`docker ps` 输出解析 / 端口整理 / Compose 标签 / 未安装与无权限提示 / 容器日志接口）、本机项目（校验与持久化、真实子进程启动 / 端口探测 / 重启 / 跨面板 PID 接管 / 停止、立即退出与日志尾部提示、外部端口占用、守护线程自启与抑制、HTTP API），以及带登录/登出/改密钥/跨站校验的 HTTP API 全流程。

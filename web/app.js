@@ -73,6 +73,7 @@
     serverLoading: false,
     serverLoadedAt: 0,
     busy: new Set(),
+    projectBusy: new Set(),
     bulkBusy: false,
     modal: null,
     confirmResolve: null,
@@ -352,6 +353,7 @@
     renderTicker();
     renderAutostartChip();
     renderTunnels();
+    renderProjects();
     renderEnv();
     if (state.server !== undefined) {
       renderServer();
@@ -515,6 +517,287 @@
       '<div><strong>另外检测到 ' + esc(u.count) + ' 个未纳管的 frpc 进程</strong>' +
       '<p>它们没有对应到上面的隧道，可能是从其他目录启动的 frpc。为避免重复注册，请确认这些进程的用途：</p>' +
       '<ul>' + items + '</ul></div></div>';
+  }
+
+  // ------------------------------------------------------------------
+  // 渲染：本机项目
+  // ------------------------------------------------------------------
+
+  function findProject(id) {
+    if (!state.data) return null;
+    return (state.data.projects || []).find(function (p) { return p.id === id; }) || null;
+  }
+
+  function projectRow(p) {
+    const busy = state.projectBusy.has(p.id);
+    const st = p.state || 'stopped';
+    const rowCls = st === 'running' ? 'running' : (st === 'starting' || st === 'external' ? 'warn' : 'stopped');
+    const dotCls = st === 'running' ? 'ok' : (st === 'starting' || st === 'external' ? 'warn' : 'idle');
+    let actionBtn;
+    if (p.managed) {
+      actionBtn = '<button class="btn small ghost" type="button" data-pact="stop" data-id="' + esc(p.id) + '"' + (busy ? ' disabled' : '') + ' title="停止由面板启动的进程">' + icon('stop') + '停止</button>';
+    } else if (p.external) {
+      actionBtn = '<button class="btn small ghost" type="button" disabled title="端口被面板之外的程序占用，面板无法停止它">' + icon('alert') + '外部占用</button>';
+    } else {
+      actionBtn = '<button class="btn small primary" type="button" data-pact="start" data-id="' + esc(p.id) + '"' + (busy ? ' disabled' : '') + ' title="启动这个项目">' + icon('play') + '启动</button>';
+    }
+    const meta = [];
+    if (p.pid) meta.push('<span class="pid-tag">PID ' + esc(p.pid) + '</span>');
+    if (p.port) {
+      meta.push('<span class="pid-tag ' + (p.port_ok ? '' : 'stopped-tag') + '" title="' + esc(p.port_detail || '') + '">端口 ' + esc(p.port) + ' · ' + (p.port_ok ? '可连通' : '未监听') + '</span>');
+    } else {
+      meta.push('<span class="pid-tag stopped-tag">未配置端口</span>');
+    }
+    (p.related_tunnels || []).forEach(function (t) {
+      meta.push('<span class="adopt-tag" title="本机端口对应的隧道">→ ' + esc(t.name) + '</span>');
+    });
+    if (p.managed && st === 'starting') meta.push('<span class="adopt-tag">等待端口就绪…</span>');
+    if (p.external) meta.push('<span class="adopt-tag">端口被其他程序占用</span>');
+    if (busy) meta.push('<span class="adopt-tag">处理中…</span>');
+    return '' +
+      '<article class="project-row ' + rowCls + '" data-project-row="' + esc(p.id) + '">' +
+        '<div class="project-id">' +
+          '<div class="project-title">' +
+            '<span class="state-dot"></span>' +
+            '<h3 title="' + esc(p.name) + '">' + esc(p.name) + '</h3>' +
+            '<span class="project-chip ' + rowCls + '">' + esc(p.state_label || st) + '</span>' +
+          '</div>' +
+          (p.note ? '<p class="project-note" title="' + esc(p.note) + '">' + esc(p.note) + '</p>' : '<p class="project-note">&nbsp;</p>') +
+          '<div class="project-meta">' + meta.join('') + '</div>' +
+        '</div>' +
+        '<div class="project-body">' +
+          '<code class="project-cmd" title="' + esc(p.command) + '">' + esc(p.command) + '</code>' +
+          '<span class="project-dir" title="' + esc(p.work_dir) + '">' + esc(p.work_dir) + '</span>' +
+        '</div>' +
+        '<div class="project-actions">' +
+          '<label class="switch" title="开机自启：面板启动时自动拉起该项目，异常退出按退避间隔重试">' +
+            '<input type="checkbox" data-prole="autostart" data-id="' + esc(p.id) + '"' + (p.auto_start ? ' checked' : '') + (busy ? ' disabled' : '') + '>' +
+            '<span class="track"></span><span>自启</span>' +
+          '</label>' +
+          actionBtn +
+          '<button class="icon-btn" type="button" data-pact="restart" data-id="' + esc(p.id) + '" title="重启" aria-label="重启 ' + esc(p.name) + '"' + ((!p.managed || busy) ? ' disabled' : '') + '>' + icon('restart') + '</button>' +
+          '<button class="icon-btn" type="button" data-pact="log" data-id="' + esc(p.id) + '" title="查看日志" aria-label="查看日志 ' + esc(p.name) + '">' + icon('log') + '</button>' +
+          '<button class="icon-btn" type="button" data-pact="edit" data-id="' + esc(p.id) + '" title="编辑" aria-label="编辑 ' + esc(p.name) + '"' + (busy ? ' disabled' : '') + '>' + icon('edit') + '</button>' +
+          '<button class="icon-btn danger" type="button" data-pact="delete" data-id="' + esc(p.id) + '" title="删除" aria-label="删除 ' + esc(p.name) + '"' + (busy ? ' disabled' : '') + '>' + icon('trash') + '</button>' +
+        '</div>' +
+      '</article>';
+  }
+
+  function renderProjects() {
+    const list = $('#project-list');
+    if (!list || !state.data) return;
+    const projects = state.data.projects || [];
+    const sub = $('#project-sub');
+    const activeCount = projects.filter(function (p) { return p.active; }).length;
+    if (sub) sub.textContent = projects.length ? ('已配置 ' + projects.length + ' 个项目 · 运行中 ' + activeCount) : '本机程序与服务的启动管理';
+    if (!projects.length) {
+      list.innerHTML = '<div class="empty-state project-empty">' + icon('box') +
+        '<h3>还没有本机项目</h3>' +
+        '<p>登记本机程序或服务（启动命令、工作目录、端口），面板即可帮你启动、停止和查看日志。</p>' +
+        '<button class="btn primary" type="button" data-pact="add-empty">' + icon('plus') + '新增第一个项目</button></div>';
+      return;
+    }
+    list.innerHTML = projects.map(projectRow).join('');
+  }
+
+  async function runProjectAction(id, act) {
+    if (state.projectBusy.has(id)) return;
+    const p = findProject(id);
+    if (!p) return;
+    state.projectBusy.add(id);
+    renderProjects();
+    try {
+      const res = await api('/api/projects/' + encodeURIComponent(id) + '/' + act, { method: 'POST', body: {} });
+      toast(res.message || '操作完成', 'ok');
+    } catch (e) {
+      toast(e.message || '操作失败', 'error', 5600);
+    } finally {
+      state.projectBusy.delete(id);
+      await loadState();
+    }
+  }
+
+  async function toggleProjectAutostart(id, input) {
+    const enabled = !!input.checked;
+    input.disabled = true;
+    try {
+      const res = await api('/api/projects/' + encodeURIComponent(id) + '/autostart', { method: 'POST', body: { enabled: enabled } });
+      toast(res.message || '已更新自启', 'ok', 2400);
+      await loadState();
+    } catch (e) {
+      input.checked = !enabled;
+      input.disabled = false;
+      toast(e.message || '更新自启失败', 'error');
+    }
+  }
+
+  async function deleteProject(p) {
+    const ok = await confirmDialog({
+      title: '删除项目「' + p.name + '」',
+      message: '将停止由面板启动的该项目进程（若有）并删除项目记录；日志文件保留。此操作不可撤销。',
+      confirmText: '删除项目',
+      danger: true,
+    });
+    if (!ok) return;
+    state.projectBusy.add(p.id);
+    renderProjects();
+    try {
+      const res = await api('/api/projects/' + encodeURIComponent(p.id), { method: 'DELETE' });
+      toast(res.message || '已删除', 'ok');
+    } catch (e) {
+      toast(e.message || '删除失败', 'error');
+    } finally {
+      state.projectBusy.delete(p.id);
+      await loadState();
+    }
+  }
+
+  function openProjectModal(p) {
+    const isEdit = !!p;
+    const html =
+      '<div class="modal-head">' +
+        '<div><h3 id="modal-title">' + (isEdit ? '编辑项目' : '新增项目') + '</h3><p>登记本机程序或服务，由面板负责启动、停止与日志</p></div>' +
+        '<button class="icon-btn" type="button" data-close-modal aria-label="关闭">' + icon('close') + '</button>' +
+      '</div>' +
+      '<form id="project-form" autocomplete="off">' +
+      '<div class="modal-body">' +
+        '<div class="form-error" id="project-form-error"></div>' +
+        '<div class="form-grid">' +
+          '<div class="field"><label for="p-name">项目名称</label>' +
+            '<input id="p-name" class="input" type="text" maxlength="64" value="' + esc(isEdit ? p.name : '') + '" placeholder="例如 WorkBuddy" required></div>' +
+          '<div class="field"><label for="p-port">端口（可选）</label>' +
+            '<input id="p-port" class="input mono" type="number" min="1" max="65535" value="' + esc(isEdit && p.port ? p.port : '') + '" placeholder="例如 8788">' +
+            '<span class="hint">留空不检测端口；填写后用于判断是否就绪并关联对应隧道</span></div>' +
+          '<div class="field full"><label for="p-work-dir">工作目录</label>' +
+            '<input id="p-work-dir" class="input mono" type="text" value="' + esc(isEdit ? p.work_dir : '') + '" placeholder="例如 D:\\project\\vbcod\\frp" required>' +
+            '<span class="hint">启动命令将在此目录下执行</span></div>' +
+          '<div class="field full"><label for="p-command">启动命令</label>' +
+            '<input id="p-command" class="input mono" type="text" value="' + esc(isEdit ? p.command : '') + '" placeholder="例如 python app.py" required>' +
+            '<span class="hint">前台长期运行的命令（Windows 下通过 cmd /c 执行并隐藏窗口）；不要用 start 等立即返回的写法，否则只能靠端口判断状态</span></div>' +
+          '<div class="field full"><label for="p-note">备注（可选）</label>' +
+            '<input id="p-note" class="input" type="text" maxlength="200" value="' + esc(isEdit ? p.note : '') + '"></div>' +
+          '<div class="field"><label class="check-row"><input type="checkbox" id="p-autostart"' + ((isEdit && p.auto_start) ? ' checked' : '') + '><span>开机自启<span class="hint">面板启动时自动拉起该项目（失败按 3 / 10 / 30 / 60 / 120 秒退避重试）</span></span></label></div>' +
+          '<div class="field"><label class="check-row"><input type="checkbox" id="p-after" checked><span>' + (isEdit && p.managed ? '保存后立即重启' : '保存后立即启动') + '</span></label></div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="modal-foot">' +
+        '<button class="btn ghost" type="button" data-close-modal>取消</button>' +
+        '<button class="btn primary" type="submit" id="project-save-btn">' + (isEdit ? '保存修改' : '创建项目') + '</button>' +
+      '</div>' +
+      '</form>';
+    openModal(html, { name: 'project-form', size: 'wide' });
+
+    const form = $('#project-form');
+    if (!form) return;
+    form.addEventListener('submit', async function (e) {
+      e.preventDefault();
+      const errBox = $('#project-form-error');
+      errBox.classList.remove('show');
+      const payload = {
+        name: $('#p-name').value.trim(),
+        work_dir: $('#p-work-dir').value.trim(),
+        command: $('#p-command').value.trim(),
+        port: $('#p-port').value.trim(),
+        note: $('#p-note').value.trim(),
+        auto_start: $('#p-autostart').checked,
+      };
+      const after = $('#p-after').checked;
+      const btn = $('#project-save-btn');
+      btn.disabled = true;
+      const oldText = btn.textContent;
+      btn.textContent = '保存中…';
+      try {
+        if (isEdit) {
+          if (after && p.managed) payload.restart = true;
+          const res = await api('/api/projects/' + encodeURIComponent(p.id), { method: 'PUT', body: payload });
+          let message = res.message || '已保存';
+          let kind = 'ok';
+          if (after && !p.managed) {
+            try {
+              const startRes = await api('/api/projects/' + encodeURIComponent(p.id) + '/start', { method: 'POST', body: {} });
+              message = startRes.message || ('已启动「' + payload.name + '」');
+            } catch (startErr) {
+              kind = 'warn';
+              message = '配置已保存，但启动失败：' + startErr.message;
+            }
+          }
+          closeModal();
+          toast(message, kind, kind === 'ok' ? 3600 : 6000);
+        } else {
+          payload.start_now = after;
+          const res = await api('/api/projects', { method: 'POST', body: payload });
+          closeModal();
+          if (res.start && res.start.ok === false) toast('项目已创建，但启动失败：' + res.start.error, 'error', 6500);
+          else toast(res.message || '项目已创建', 'ok');
+        }
+        await loadState();
+      } catch (err) {
+        let msg = err.message || '保存失败';
+        if (err.payload && Array.isArray(err.payload.errors) && err.payload.errors.length > 1) msg = err.payload.errors.join('\n');
+        errBox.textContent = msg;
+        errBox.classList.add('show');
+        btn.disabled = false;
+        btn.textContent = oldText;
+      }
+    });
+  }
+
+  function openProjectLogs(p) {
+    const html =
+      '<div class="modal-head">' +
+        '<div><h3 id="modal-title">项目日志 · ' + esc(p.name) + '</h3><p>程序标准输出 / 错误输出，每 2.5 秒自动刷新</p></div>' +
+        '<button class="icon-btn" type="button" data-close-modal aria-label="关闭">' + icon('close') + '</button>' +
+      '</div>' +
+      '<div class="modal-body">' +
+        '<div class="log-meta">' +
+          '<span class="log-path" id="project-log-path">' + esc(p.log_path || '') + '</span>' +
+          '<span class="spacer"></span>' +
+          '<select id="project-log-lines" class="input" style="width:auto;height:28px;font-size:12px;padding:0 6px">' +
+            '<option value="100">最近 100 行</option><option value="200" selected>最近 200 行</option><option value="500">最近 500 行</option>' +
+          '</select>' +
+          '<button class="btn small ghost" type="button" id="project-log-refresh">' + icon('refresh') + '刷新</button>' +
+        '</div>' +
+        '<pre class="log-view" id="project-log-view"><span class="log-empty">正在读取日志…</span></pre>' +
+      '</div>' +
+      '<div class="modal-foot"><span class="server-checked" style="margin-right:auto" id="project-log-status"></span>' +
+        '<button class="btn ghost" type="button" data-close-modal>关闭</button></div>';
+    openModal(html, { name: 'project-log', size: 'wide' });
+
+    let firstLoad = true;
+    async function refreshLog() {
+      const pre = $('#project-log-view');
+      if (!pre) return;
+      const sel = $('#project-log-lines');
+      const n = sel ? sel.value : 200;
+      const atBottom = firstLoad || (pre.scrollHeight - pre.scrollTop - pre.clientHeight < 70);
+      try {
+        const r = await request('/api/projects/' + encodeURIComponent(p.id) + '/log?lines=' + encodeURIComponent(n));
+        if (!$('#project-log-view')) return;
+        const json = r.json;
+        if (!json.ok) {
+          pre.innerHTML = '<span class="l-e">' + esc(json.error || json.message || '读取日志失败') + '</span>';
+          return;
+        }
+        const pathEl = $('#project-log-path');
+        if (pathEl && json.path) pathEl.textContent = json.path;
+        const emptyText = json.exists === false
+          ? '还没有日志文件，启动项目后输出会写入 ' + (json.path || 'data/logs/projects/')
+          : '日志文件为空，等待程序输出…';
+        pre.innerHTML = renderLogLines(json.lines || [], emptyText);
+        if (atBottom) pre.scrollTop = pre.scrollHeight;
+        const statusEl = $('#project-log-status');
+        if (statusEl) statusEl.textContent = '更新于 ' + fmtTime(new Date().toISOString()) + ' · 共显示 ' + (json.lines || []).length + ' 行';
+        firstLoad = false;
+      } catch (e) {
+        if ($('#project-log-view')) pre.innerHTML = '<span class="l-e">' + esc(e.message || '读取日志失败') + '</span>';
+      }
+    }
+    const refreshBtn = $('#project-log-refresh');
+    if (refreshBtn) refreshBtn.addEventListener('click', refreshLog);
+    const linesSel = $('#project-log-lines');
+    if (linesSel) linesSel.addEventListener('change', refreshLog);
+    refreshLog();
+    state.logTimer = setInterval(refreshLog, 2500);
   }
 
   function renderEnv() {
@@ -1582,6 +1865,29 @@
       btn.disabled = false;
     });
     $('#add-btn').addEventListener('click', function () { openTunnelModal(null); });
+    const addProjectBtn = $('#add-project-btn');
+    if (addProjectBtn) addProjectBtn.addEventListener('click', function () { openProjectModal(null); });
+    const projectListEl = $('#project-list');
+    if (projectListEl) {
+      projectListEl.addEventListener('click', function (e) {
+        const btn = e.target.closest('[data-pact]');
+        if (!btn) return;
+        const act = btn.dataset.pact;
+        const id = btn.dataset.id;
+        if (act === 'add-empty') { openProjectModal(null); return; }
+        const p = findProject(id);
+        if (!p) return;
+        if (act === 'start' || act === 'stop' || act === 'restart') runProjectAction(id, act);
+        else if (act === 'log') openProjectLogs(p);
+        else if (act === 'edit') openProjectModal(p);
+        else if (act === 'delete') deleteProject(p);
+      });
+      projectListEl.addEventListener('change', function (e) {
+        const input = e.target.closest('input[data-prole="autostart"]');
+        if (!input) return;
+        toggleProjectAutostart(input.dataset.id, input);
+      });
+    }
     $('#settings-btn').addEventListener('click', function () { openSettings(); });
     $('#autostart-chip').addEventListener('click', toggleManagerAutostart);
     $('#server-refresh-btn').addEventListener('click', function () { loadServer(true); });
@@ -1664,6 +1970,8 @@
   function init() {
     $('#refresh-btn').innerHTML = icon('refresh');
     $('#add-btn').innerHTML = icon('plus') + '<span>新增隧道</span>';
+    const addProjectBtnInit = $('#add-project-btn');
+    if (addProjectBtnInit) addProjectBtnInit.innerHTML = icon('plus') + '<span>新增项目</span>';
     $('#server-refresh-btn').innerHTML = icon('refresh');
     const dockerRefreshBtnInit = $('#docker-refresh-btn');
     if (dockerRefreshBtnInit) dockerRefreshBtnInit.innerHTML = icon('refresh');
