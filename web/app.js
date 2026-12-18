@@ -628,26 +628,36 @@
     }
     const list = d.containers || [];
     const total = d.total != null ? d.total : list.length;
-    if (sub) sub.textContent = '运行中 ' + (d.running || 0) + ' / 共 ' + total;
+    if (sub) sub.textContent = 'Docker 容器 · 运行中 ' + (d.running || 0) + ' / 共 ' + total;
     if (!list.length) {
       body.innerHTML = '<div class="docker-empty">' + icon('box') + '<span>服务器上还没有 Docker 容器</span></div>';
       return;
     }
-    body.innerHTML = '<ul class="docker-list">' + list.map(function (c) {
-      const stateText = String(c.state || '').toLowerCase();
-      const running = stateText === 'running';
-      const cls = running ? 'ok' : (stateText === 'restarting' || stateText === 'paused' ? 'warn' : 'idle');
+    const stateMap = {
+      running: { cls: 'ok', label: '运行中' },
+      restarting: { cls: 'warn', label: '重启中' },
+      paused: { cls: 'warn', label: '已暂停' },
+      exited: { cls: 'idle', label: '已退出' },
+      created: { cls: 'idle', label: '已创建' },
+      dead: { cls: 'idle', label: '异常' },
+    };
+    body.innerHTML = '<ul class="docker-grid">' + list.map(function (c) {
+      const st = stateMap[String(c.state || '').toLowerCase()] || { cls: 'idle', label: c.state || '未知' };
+      const ports = String(c.ports || '').split(',').map(function (p) { return p.trim(); }).filter(Boolean);
       const proj = c.project ? (c.project + (c.service ? ' / ' + c.service : '')) : '';
-      return '<li class="docker-item ' + cls + '">' +
-        '<div class="docker-item-head">' +
-          '<span class="t-dot ' + cls + '"></span>' +
+      return '<li class="docker-card ' + st.cls + '">' +
+        '<div class="docker-card-head">' +
+          '<span class="t-dot ' + st.cls + '"></span>' +
           '<strong class="docker-name" title="' + esc(c.name) + '">' + esc(c.name) + '</strong>' +
-          '<span class="docker-status" title="' + esc(c.status || c.state) + '">' + esc(c.status || c.state || '') + '</span>' +
+          '<span class="docker-pill">' + esc(st.label) + '</span>' +
         '</div>' +
+        (c.status ? '<div class="docker-card-status" title="' + esc(c.status) + '">' + esc(c.status) + '</div>' : '') +
         '<div class="docker-image" title="' + esc(c.image) + '">' + esc(c.image) + '</div>' +
-        (c.ports ? '<div class="docker-ports" title="' + esc(c.ports) + '">' + esc(c.ports) + '</div>' : '') +
-        (proj ? '<div class="docker-meta" title="' + esc(proj) + '">' + esc(proj) + '</div>' : '') +
-        '<div class="docker-item-actions">' +
+        (ports.length
+          ? '<div class="docker-ports">' + ports.map(function (p) { return '<span class="docker-port-chip">' + esc(p) + '</span>'; }).join('') + '</div>'
+          : '<div class="docker-no-ports">无端口映射</div>') +
+        '<div class="docker-card-foot">' +
+          (proj ? '<span class="docker-meta" title="' + esc(proj) + '">' + esc(proj) + '</span>' : '<span class="docker-meta"></span>') +
           '<button class="btn small ghost" type="button" data-docker-log="' + esc(c.name) + '">' + icon('terminal') + '日志</button>' +
         '</div>' +
       '</li>';
