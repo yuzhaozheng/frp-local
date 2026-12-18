@@ -300,9 +300,6 @@ a { color: var(--accent); }
 .layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 340px;
-  grid-template-areas:
-    "tunnels rail"
-    "docker docker";
   gap: 22px;
   align-items: start;
   max-width: 1460px;
@@ -310,8 +307,7 @@ a { color: var(--accent); }
   padding: 0 28px;
 }
 .layout > * { min-width: 0; }
-.tunnel-panel { grid-area: tunnels; }
-.docker-panel { grid-area: docker; }
+.main-col { display: grid; gap: 22px; min-width: 0; align-content: start; }
 
 .panel {
   background: var(--surface);
@@ -657,7 +653,7 @@ a.ep-addr:hover { color: #64d0c5; }
 
 /* ---------- 右侧栏 ---------- */
 
-.rail { grid-area: rail; display: grid; gap: 18px; min-width: 0; }
+.rail { display: grid; gap: 18px; min-width: 0; }
 
 .server-body { padding: 16px 18px 18px; }
 
@@ -1333,7 +1329,10 @@ textarea { height: auto; min-height: 68px; padding: 8px 10px; line-height: 1.5; 
       "rail"
       "docker";
   }
-  .rail { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+  .main-col { display: contents; }
+  .tunnel-panel { grid-area: tunnels; }
+  .rail { grid-area: rail; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+  .docker-panel { grid-area: docker; }
 }
 
 @media (max-width: 1120px) {

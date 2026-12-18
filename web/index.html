@@ -73,6 +73,7 @@
 </header>
 
 <main class="layout">
+  <div class="main-col">
   <section class="panel tunnel-panel" aria-labelledby="tunnels-title">
     <div class="panel-head">
       <div class="panel-heading">
@@ -99,6 +100,20 @@
     </div>
   </section>
 
+  <section class="panel docker-panel" id="docker-panel" aria-labelledby="docker-title">
+    <div class="panel-head compact">
+      <div class="panel-heading">
+        <h2 id="docker-title">服务器服务</h2>
+        <p id="docker-sub">Docker 容器</p>
+      </div>
+      <button id="docker-refresh-btn" class="icon-btn" type="button" title="刷新容器状态" aria-label="刷新容器状态"></button>
+    </div>
+    <div id="docker-body" class="docker-body">
+      <div class="loading-state small"><span class="spinner"></span><p>正在查询 Docker 容器…</p></div>
+    </div>
+  </section>
+  </div>
+
   <aside class="rail">
     <section class="panel server-panel" id="server-panel" aria-labelledby="server-title">
       <div class="panel-head compact">
@@ -124,18 +139,6 @@
     </section>
   </aside>
 
-  <section class="panel docker-panel" id="docker-panel" aria-labelledby="docker-title">
-    <div class="panel-head compact">
-      <div class="panel-heading">
-        <h2 id="docker-title">服务器服务</h2>
-        <p id="docker-sub">Docker 容器</p>
-      </div>
-      <button id="docker-refresh-btn" class="icon-btn" type="button" title="刷新容器状态" aria-label="刷新容器状态"></button>
-    </div>
-    <div id="docker-body" class="docker-body">
-      <div class="loading-state small"><span class="spinner"></span><p>正在查询 Docker 容器…</p></div>
-    </div>
-  </section>
 </main>
 </div>
 

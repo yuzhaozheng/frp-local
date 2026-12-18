@@ -136,7 +136,7 @@ frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
 - 展示内容：`systemctl show frps`（ActiveState、SubState、MainPID、启动时间、内存）、`ps`（运行时长、CPU）、`ss -lntp`（frps 监听端口）、`ss -tnp`（连接数）。
 - 日志：`journalctl -u frps --no-pager -n N -o short-iso`，支持按关键词/隧道名筛选。
 - 操作：重启 frps（`systemctl restart frps`，需二次确认；重启期间所有隧道会短暂断开并自动重连）。
-- **Docker 容器观测**：右侧栏「服务器服务」面板通过同一条 SSH 连接执行 `docker ps -a --no-trunc --format '{{json .}}'`，列出服务器上由 Docker 启动的服务：容器名、镜像、状态（`Up 2 hours` / `Exited ...`）、端口映射（自动合并 IPv4/IPv6 重复项）、Compose 项目 / 服务名；运行中的排在前面，标题显示「运行中 x / 共 y」。支持点击容器「日志」按钮查看 `docker logs --tail N`（100/200/500 行）。Docker 未安装、当前 SSH 用户无权限（不在 docker 组）或 daemon 未运行时，面板会给出对应提示而不是报错。仅观测，不提供启停 / 重启容器操作。
+- **Docker 容器观测**：主栏下方「服务器服务」面板（与「隧道链路」同列，右侧栏仍为「交换服务器」和「运行环境」）通过同一条 SSH 连接执行 `docker ps -a --no-trunc --format '{{json .}}'`，列出服务器上由 Docker 启动的服务：容器名、镜像、状态（`Up 2 hours` / `Exited ...`）、端口映射（自动合并 IPv4/IPv6 重复项）、Compose 项目 / 服务名；以自适应卡片网格排列，运行中的排在前面，标题显示「运行中 x / 共 y」。支持点击容器「日志」按钮查看 `docker logs --tail N`（100/200/500 行）。Docker 未安装、当前 SSH 用户无权限（不在 docker 组）或 daemon 未运行时，面板会给出对应提示而不是报错。仅观测，不提供启停 / 重启容器操作。
 
 ### 5. 链路测通
 
