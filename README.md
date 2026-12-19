@@ -17,8 +17,8 @@ FRP 隧道台是一个轻量的本地 Web 管理面板：它扫描并纳管本�
 
 1. **观测**：本机有多少条内网穿透、哪些 frpc 在运行、本机目标服务和公网入口是否连通。
 2. **CRUD**：在网页里新增、编辑、删除隧道，启停或重启对应 frpc 进程。
-3. **本机项目管理**：登记隧道本机端指向的程序或服务（启动命令、工作目录、可选端口），由面板启动 / 停止 / 重启、查看日志和按自启开关自动拉起。
-4. **自启动**：登录 Windows 后自动在后台启动面板，并拉起开启了「自启」的隧道和本机项目；异常退出会按退避间隔自动重启。
+3. **本机项目管理**：登记隧道本机端指向的程序或服务（启动命令、工作目录、可选端口、是否依赖 Docker），由面板启动 / 停止 / 重启、查看日志和按自启开关自动拉起。
+4. **自启动**：登录 Windows 后自动在后台启动面板，并拉起开启了「自启」的隧道和本机项目；依赖 Docker 的项目会先拉起 Docker Desktop 并等待引擎就绪，再启动项目；异常退出会按退避间隔自动重启。
 5. **服务器观测与测通（可选）**：通过 SSH 查看远端 `frps.service` 状态、内存、监听端口、连接数和 `journalctl` 日志，必要时重启 frps；查看服务器上 Docker 容器列表（状态、镜像、端口映射、Compose 项目）及单个容器日志；配置完成后可一键「测通」，逐项校验 frpc 程序、控制端口、SSH、frps 服务与监听端口，并比对服务器 `frps.toml` 与本机的 Token / TLS / 端口配置是否一致。
 
 它**不做什么**：不转发流量、不修改服务器 frps 配置、不做多用户/角色权限。面板提供单密钥登录，但如果要暴露到公网，仍建议再加 HTTPS 反向代理和 IP 白名单。
@@ -34,7 +34,7 @@ frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
    ├── data/config.json         面板设置 + 隧道定义
    ├── data/configs/<id>.toml   为每条隧道生成的 frpc 配置
    ├── data/logs/<id>.log       每条隧道的 frpc 日志
-   ├── data/projects.json       本机项目定义（启动命令 / 工作目录 / 端口）
+   ├── data/projects.json       本机项目定义（启动命令 / 工作目录 / 端口 / Docker 依赖）
    ├── data/project_pids.json   面板启动的项目进程 PID（重启后接管用）
    ├── data/logs/projects/<id>.log  项目程序标准输出 / 错误输出
    ├── data/manager.log         面板自身日志
@@ -162,15 +162,22 @@ frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
 
 ### 6. 本机项目管理
 
-- 入口：左侧主栏「**本机项目**」面板（「隧道链路」与「服务器服务」之间），右上角「新增项目」。
-- 每条项目字段：`name`、`work_dir`（工作目录）、`command`（启动命令，单行，最长 500 字）、`port`（可选，本机端口）、`auto_start`、`note`。
+- 入口：左侧主栏「**本机项目**」面板（「隧道链路」与「服务器服务」之间），右上角有 Docker 状态、**启动 Docker** 与「新增项目」。
+- 每条项目字段：`name`、`work_dir`（工作目录）、`command`（启动命令，单行，最长 500 字）、`port`（可选，本机端口）、`requires_docker`（是否依赖 Docker）、`auto_start`、`note`。
   - 名称和端口均不可与已有项目重复；命令和工作目录不能为空。
   - `port` 留空表示不检测端口；填写后由面板探测 `127.0.0.1:port` 是否可连通，用于判断就绪状态，并自动显示本机端口相同的隧道为「→ 隧道名」。
+- Docker 前置条件：
+  - 勾选「依赖 Docker」的项目在启动、重启和自启前，先检查本机 Docker 引擎；未就绪时自动启动 Docker Desktop 并等待 `docker info` 成功（最长约 150 秒），确认就绪后才执行项目启动命令。
+  - 面板启动时先处理非 Docker 项目，再处理 Docker 依赖项目；多个 Docker 依赖项目会复用已经就绪的 Docker，不会重复启动。
+  - 面板头部显示 Docker 状态，未运行时可直接点「启动 Docker」；Docker 未就绪时依赖项目显示「等待 Docker / Docker 不可用」，启动失败会进入自启退避重试。
+  - 自动探测 `docker` 命令及常见安装目录（包括 `D:\Docker` 和 `Program Files\Docker`）；也可用环境变量 `FRP_MANAGER_DOCKER_CLI`、`FRP_MANAGER_DOCKER_DESKTOP` 指定 CLI 与 Docker Desktop 路径。
+  - Windows 下可自动拉起 Docker Desktop；Linux/macOS 下只检测 Docker 引擎，不会自动启动 Docker Desktop。
 - 启动：在当前用户权限下通过系统 shell 隐藏窗口执行（Windows 为 `cmd.exe /c`，Linux 为 `/bin/sh -c`），工作目录为 `work_dir`；标准输出和错误输出追加写入 `data/logs/projects/<id>.log`，启动后等待 0.8 秒，若进程立即退出会返回退出码和日志末尾几行。
 - 状态：
   - **运行中**：面板托管的 PID 存活，且端口（若配置）可连通；
   - **启动中**：PID 存活但端口尚未监听；
   - **外部占用**：没有面板托管的 PID，但端口已被本机其他程序监听（不自动启动、不重复启动，也不能由面板停止）；
+  - **等待 Docker / Docker 不可用**：项目声明依赖 Docker，但当前 Docker 引擎未就绪；
   - **已停止**：以上都不满足。
 - 停止：Windows 用 `taskkill /PID <pid> /T /F` 结束进程树；Linux 杀整个进程组；手动停止后本次面板运行期间不会被自启逻辑拉起。
 - 重启：先停止再启动。编辑运行中的项目并勾选「保存后立即重启」也会重启。
@@ -236,6 +243,8 @@ frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
 | GET | `/api/projects/<id>/log?lines=200` | 需要 | 读取项目日志末尾 N 行 |
 | GET / PUT | `/api/settings` | 需要 | 读取（脱敏）/ 更新全局设置 |
 | GET / POST | `/api/autostart` | 需要 | 查询 / 开关面板开机自启（`{"enabled": true/false}`） |
+| GET | `/api/docker/status?force=1` | 需要 | 本机 Docker CLI 与引擎状态（`available` / `ready` / `desktop_path` 等） |
+| POST | `/api/docker/start` | 需要 | 启动本机 Docker Desktop 并等待引擎就绪 |
 | GET | `/api/server/status?force=1` | 需要 | 服务器 frps 状态（SSH） |
 | GET | `/api/server/logs?lines=200&q=关键词` | 需要 | 服务器 journalctl 日志 |
 | GET | `/api/server/docker/logs?name=容器名&lines=200` | 需要 | 服务器 Docker 容器日志（`docker logs --tail N`） |
@@ -351,4 +360,4 @@ HTTP 探测超时 1.6 秒、TCP 探测超时 1 秒。上游服务响应慢时会
 python -m unittest discover -s tests -v
 ```
 
-共 22 个测试，在 Linux 沙箱中用 `gcc` 编译 `tests/fake_frpc.c` 作为假 frpc，覆盖：TOML 容错解析、既有配置导入、设置脱敏、CRUD 校验、进程启停/重启、日志分析、旧进程接管、未纳管进程检测、开机自启 VBS、设置更新（token 保持、密码加密解密）、访问密钥存储与登录限速、无凭据服务器状态、链路测通（临时覆盖设置、端口探测、模拟 SSH 下的服务/监听端口/Token/TLS/端口配置校验）、Docker 观测（`docker ps` 输出解析 / 端口整理 / Compose 标签 / 未安装与无权限提示 / 容器日志接口）、本机项目（校验与持久化、真实子进程启动 / 端口探测 / 重启 / 跨面板 PID 接管 / 停止、立即退出与日志尾部提示、外部端口占用、守护线程自启与抑制、HTTP API），以及带登录/登出/改密钥/跨站校验的 HTTP API 全流程。
+共 24 个测试，在 Linux 沙箱中用 `gcc` 编译 `tests/fake_frpc.c` 作为假 frpc，覆盖：TOML 容错解析、既有配置导入、设置脱敏、CRUD 校验、进程启停/重启、日志分析、旧进程接管、未纳管进程检测、开机自启 VBS、设置更新（token 保持、密码加密解密）、访问密钥存储与登录限速、无凭据服务器状态、链路测通（临时覆盖设置、端口探测、模拟 SSH 下的服务/监听端口/Token/TLS/端口配置校验）、Docker 观测（`docker ps` 输出解析 / 端口整理 / Compose 标签 / 未安装与无权限提示 / 容器日志接口）、本机项目（校验与持久化、真实子进程启动 / 端口探测 / 重启 / 跨面板 PID 接管 / 停止、立即退出与日志尾部提示、外部端口占用、守护线程自启与抑制、Docker 前置条件与启动顺序、HTTP API），以及带登录/登出/改密钥/跨站校验的 HTTP API 全流程。

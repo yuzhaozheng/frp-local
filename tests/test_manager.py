@@ -589,11 +589,12 @@ class FrpManagerTests(unittest.TestCase):
 
         res = mgr.create_project({
             "name": "p1", "work_dir": str(self.base), "command": "echo hi",
-            "port": 19001, "note": "n", "auto_start": True,
+            "port": 19001, "note": "n", "requires_docker": True, "auto_start": True,
         })
         self.assertTrue(res["ok"], res)
         proj = res["project"]
         self.assertEqual(proj["port"], 19001)
+        self.assertTrue(proj["requires_docker"])
         self.assertTrue(proj["auto_start"])
 
         dup = mgr.create_project({"name": "p1", "work_dir": str(self.base), "command": "echo hi"})
@@ -609,10 +610,11 @@ class FrpManagerTests(unittest.TestCase):
 
         upd = mgr.update_project(proj["id"], {
             "name": "p1", "work_dir": str(self.base), "command": "echo bye",
-            "port": "", "auto_start": False,
+            "port": "", "requires_docker": False, "auto_start": False,
         })
         self.assertTrue(upd["ok"], upd)
         self.assertIsNone(upd["project"]["port"])
+        self.assertFalse(upd["project"]["requires_docker"])
         self.assertEqual(upd["project"]["command"], "echo bye")
         self.assertEqual(upd["project"]["created_at"], proj["created_at"])
 
@@ -750,6 +752,86 @@ class FrpManagerTests(unittest.TestCase):
         stp = mgr.stop_project(ext_id)
         self.assertFalse(stp["ok"])
         self.assertIn("无法停止", stp["error"])
+
+    def test_project_docker_prerequisite_starts_before_project(self):
+        mgr = self.new_manager()
+        port = self._free_port()
+        fake_desktop = self.base / "Docker Desktop.exe"
+        fake_desktop.write_bytes(b"")
+        docker_state = {"ready": False, "launched": []}
+
+        def fake_probe():
+            if docker_state["ready"]:
+                return mgr._docker_payload(
+                    available=True, ready=True, version="27.0", cli_path="docker",
+                    desktop_path=str(fake_desktop), reason="ok",
+                    message="Docker 引擎已就绪（27.0）",
+                )
+            return mgr._docker_payload(
+                available=True, ready=False, cli_path="docker",
+                desktop_path=str(fake_desktop), reason="daemon_down",
+                message="Docker Desktop 未运行（Docker 引擎未就绪）",
+            )
+
+        def fake_launch(path):
+            docker_state["launched"].append(path)
+            docker_state["ready"] = True
+
+        with mock.patch.object(mgr, "_probe_docker", side_effect=fake_probe), \
+             mock.patch.object(mgr, "_launch_docker_desktop", side_effect=fake_launch), \
+             mock.patch.object(fm, "DOCKER_POLL_INTERVAL", 0.02):
+            res = mgr.create_project({
+                "name": "docker-app", "work_dir": str(self.base),
+                "command": self._http_server_command(port), "port": port,
+                "requires_docker": True,
+            })
+            self.assertTrue(res["ok"], res)
+            project_id = res["project"]["id"]
+
+            before = mgr.project_status(mgr._find_project(project_id))
+            self.assertEqual(before["state"], "waiting")
+            self.assertEqual(before["state_label"], "等待 Docker")
+            self.assertFalse(before["active"])
+            self.assertTrue(before["requires_docker"])
+            self.assertFalse(before["docker_ready"])
+
+            started = mgr.start_project(project_id)
+            self.assertTrue(started["ok"], started)
+            self.assertEqual(docker_state["launched"], [str(fake_desktop)])
+            self.assertIn("Docker Desktop", started["message"])
+            self.assertTrue(started["docker"]["ready"])
+
+            after = self._wait_project_port(mgr, project_id)
+            self.assertTrue(after["managed"], after)
+            self.assertTrue(after["port_ok"], after)
+            self.assertEqual(after["state"], "running")
+            self.assertTrue(after["docker_ready"])
+
+            full = mgr.get_state()
+            self.assertIn("docker", full)
+            self.assertTrue(full["docker"]["ready"])
+            self.assertTrue(mgr.stop_project(project_id)["ok"])
+            self.assertTrue(mgr.delete_project(project_id)["ok"])
+
+    def test_project_supervisor_orders_docker_dependents_last(self):
+        mgr = self.new_manager()
+        mgr.tunnels = []
+        dep = mgr.create_project({
+            "name": "docker-app", "work_dir": str(self.base), "command": "echo docker",
+            "requires_docker": True, "auto_start": True,
+        })
+        plain = mgr.create_project({
+            "name": "plain", "work_dir": str(self.base), "command": "echo plain",
+            "auto_start": True,
+        })
+        self.assertTrue(dep["ok"] and plain["ok"])
+        dep_id = dep["project"]["id"]
+        plain_id = plain["project"]["id"]
+        calls = []
+        with mock.patch.object(mgr, "project_status", return_value={"active": False}), \
+             mock.patch.object(mgr, "start_project", side_effect=lambda pid: calls.append(pid) or {"ok": True}):
+            mgr._supervisor_tick()
+        self.assertEqual(calls, [plain_id, dep_id])
 
     def test_project_autostart_supervisor(self):
         mgr = self.new_manager(frp_dir=self.only_fake_frp_dir())
@@ -1119,6 +1201,7 @@ class FrpManagerTests(unittest.TestCase):
             code, state = call("GET", "/api/state")
             self.assertEqual(code, 200)
             self.assertTrue(state["ok"])
+            self.assertIn("docker", state)
             self.assertEqual(state["summary"]["total"], 3)
             self.assertEqual(len(state["tunnels"]), 3)
             self.assertNotIn("auth_token", state["settings"])
@@ -1232,15 +1315,35 @@ class FrpManagerTests(unittest.TestCase):
             self.assertFalse(dlog["ok"])
             self.assertIn(dlog.get("code"), ("no_paramiko", "no_credentials"))
 
+            # 本机 Docker 前置条件接口：未登录 401；登录后可查询并触发启动
+            code, _ = http_call(base, "GET", "/api/docker/status")
+            self.assertEqual(code, 401)
+            code, _ = http_call(base, "POST", "/api/docker/start", {})
+            self.assertEqual(code, 401)
+            code, dstatus = call("GET", "/api/docker/status?force=1")
+            self.assertEqual(code, 200, dstatus)
+            self.assertTrue(dstatus["ok"])
+            self.assertIn("ready", dstatus["docker"])
+            with mock.patch.object(mgr, "ensure_docker", return_value={
+                "ok": True, "started": True, "message": "Docker Desktop 已启动并可用",
+                "docker": mgr._docker_payload(available=True, ready=True, version="27.0"),
+            }) as ensure_mock:
+                code, dstart = call("POST", "/api/docker/start", {})
+                self.assertEqual(code, 200, dstart)
+                self.assertTrue(dstart["ok"])
+                self.assertTrue(dstart["started"])
+                ensure_mock.assert_called_once_with()
+
             # 本机项目接口：未登录 401；登录后可增删改查、自启与日志
             code, _ = http_call(base, "POST", "/api/projects", {"name": "x"})
             self.assertEqual(code, 401)
             code, pres = call("POST", "/api/projects", {
                 "name": "api-proj", "work_dir": str(self.base), "command": "echo hi",
-                "port": 19981, "auto_start": False, "note": "api",
+                "port": 19981, "requires_docker": True, "auto_start": False, "note": "api",
             })
             self.assertEqual(code, 200, pres)
             self.assertTrue(pres["ok"])
+            self.assertTrue(pres["project"]["requires_docker"])
             proj_id = pres["project"]["id"]
             code, plist = call("GET", "/api/projects")
             self.assertEqual(code, 200)
@@ -1250,10 +1353,11 @@ class FrpManagerTests(unittest.TestCase):
             self.assertTrue(any(p["id"] == proj_id for p in full_state["projects"]))
             code, pupd = call("PUT", "/api/projects/" + proj_id, {
                 "name": "api-proj", "work_dir": str(self.base), "command": "echo bye",
-                "port": "", "auto_start": True,
+                "port": "", "requires_docker": False, "auto_start": True,
             })
             self.assertEqual(code, 200, pupd)
             self.assertTrue(pupd["ok"])
+            self.assertFalse(pupd["project"]["requires_docker"])
             code, pauto = call("POST", "/api/projects/" + proj_id + "/autostart", {"enabled": False})
             self.assertEqual(code, 200)
             self.assertFalse(pauto["project"]["auto_start"])

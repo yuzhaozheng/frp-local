@@ -270,6 +270,7 @@ a { color: var(--accent); }
 .btn.danger.solid:hover { background: #9c3329; border-color: #9c3329; }
 .btn.small { height: 29px; padding: 0 10px; font-size: 12.5px; }
 .btn.tiny { height: 26px; padding: 0 9px; font-size: 12px; }
+.btn.spinning svg { animation: spin .8s linear infinite; }
 
 .icon-btn {
   display: inline-flex;
@@ -338,8 +339,10 @@ a { color: var(--accent); }
   color: var(--muted);
 }
 
-.bulk-actions {
+.bulk-actions,
+.panel-actions {
   display: flex;
+  align-items: center;
   gap: 6px;
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -469,6 +472,21 @@ a { color: var(--accent); }
   color: #0a6150;
 }
 .pid-tag.stopped-tag { background: var(--surface-3); color: var(--muted); }
+.docker-status {
+  display: inline-flex;
+  align-items: center;
+  height: 29px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-3);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.docker-status.ok { border-color: transparent; background: var(--ok-soft); color: var(--ok); }
+.docker-status.warn { border-color: transparent; background: var(--warn-soft); color: var(--warn); }
 .adopt-tag {
   padding: 1px 6px;
   border-radius: 3px;
@@ -1142,6 +1160,7 @@ textarea { height: auto; min-height: 68px; padding: 8px 10px; line-height: 1.5; 
   max-width: 292px;
 }
 .project-actions .btn { height: 30px; padding: 0 11px; font-size: 12.5px; }
+.docker-dependency-tag.waiting { border-color: var(--warn); background: var(--warn-soft); color: var(--warn); }
 .project-empty { padding: 26px 16px; }
 
 /* ---------- 服务器 Docker 服务（全宽卡片区） ---------- */
@@ -1460,7 +1479,8 @@ textarea { height: auto; min-height: 68px; padding: 8px 10px; line-height: 1.5; 
   .autostart-chip { padding: 0 9px; }
   .ticker-item { padding: 4px 12px; }
   .panel-head { flex-direction: column; align-items: flex-start; }
-  .bulk-actions { justify-content: flex-start; }
+  .bulk-actions,
+  .panel-actions { justify-content: flex-start; }
   .tunnel-row { padding: 15px 14px 15px 20px; }
   .project-row { padding: 14px 14px 14px 20px; }
   .link { grid-template-columns: minmax(0, 1fr); gap: 0; }

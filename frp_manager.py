@@ -36,7 +36,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 APP_NAME = "FRP 隧道控制台"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 DEFAULT_PANEL_PORT = 18765
@@ -44,6 +44,12 @@ DEFAULT_SERVER_ADDR = "203.0.113.10"
 DEFAULT_SERVER_PORT = 7000
 DEFAULT_FRP_DIR_POSIX = str(BASE_DIR / "frp_runtime")
 STARTUP_FILE_NAME = "FRP-Tunnel-Manager.vbs"
+
+# 本机 Docker 前置条件
+DOCKER_STATUS_CACHE_SECONDS = 10.0
+DOCKER_PROBE_TIMEOUT = 4.0
+DOCKER_START_TIMEOUT = 150.0
+DOCKER_POLL_INTERVAL = 1.0
 
 # 访问控制
 SESSION_COOKIE_NAME = "frp_session"
@@ -458,6 +464,7 @@ def normalize_project(data: Dict[str, Any], existing: Optional[Dict[str, Any]] =
         "work_dir": str(base.get("work_dir") or "").strip(),
         "command": str(base.get("command") or "").strip(),
         "port": port,
+        "requires_docker": as_bool(base.get("requires_docker"), False),
         "auto_start": as_bool(base.get("auto_start"), False),
         "note": str(base.get("note") or "").strip()[:200],
         "created_at": base.get("created_at") or now_iso(),
@@ -614,7 +621,7 @@ def _pid_alive(pid: int) -> bool:
         try:
             out = subprocess.run(
                 ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, encoding="oem", errors="replace", timeout=5,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             return str(pid) in (out.stdout or "")
@@ -641,7 +648,7 @@ def _kill_pid(pid: int) -> None:
     if os.name == "nt":
         subprocess.run(
             ["taskkill", "/PID", str(pid), "/T", "/F"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     else:
@@ -973,6 +980,10 @@ class Manager:
         self._proxy_cache: Dict[str, Tuple[float, set]] = {}
         self._popen: Dict[str, subprocess.Popen] = {}
         self._server_cache: Dict[str, Any] = {"timestamp": 0.0, "data": None}
+        self._docker_cache: Dict[str, Any] = {"timestamp": 0.0, "data": None}
+        self._docker_status_lock = threading.Lock()
+        self._docker_start_lock = threading.Lock()
+        self._docker_starting = False
         self._process_cache: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
         self._stop_event = threading.Event()
         self.started_at = time.time()
@@ -1601,6 +1612,273 @@ class Manager:
             "restart_required": bool(secret_changed),
         }
 
+    # ---------------------- 本机 Docker 前置条件 ----------------------
+
+    @staticmethod
+    def _docker_payload(**overrides: Any) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "available": False,
+            "ready": False,
+            "starting": False,
+            "version": "",
+            "reason": "not_installed",
+            "message": "未找到 Docker CLI（docker.exe）",
+            "cli_path": "",
+            "desktop_path": "",
+            "can_start": False,
+            "checked_at": now_iso(),
+        }
+        payload.update(overrides)
+        payload["can_start"] = bool(
+            payload.get("available")
+            and payload.get("desktop_path")
+            and not payload.get("ready")
+            and not payload.get("starting")
+        )
+        return payload
+
+    def _decorate_docker_status(self, info: Optional[Dict[str, Any]], cached: bool = False) -> Dict[str, Any]:
+        out = self._docker_payload()
+        if isinstance(info, dict):
+            out.update(info)
+        with self.lock:
+            starting = bool(self._docker_starting)
+        out["starting"] = starting or bool(out.get("starting"))
+        out["cached"] = bool(cached)
+        out["can_start"] = bool(
+            out.get("available")
+            and out.get("desktop_path")
+            and not out.get("ready")
+            and not out.get("starting")
+        )
+        return out
+
+    def _find_docker_cli(self) -> str:
+        candidates: List[str] = []
+        env_path = str(os.environ.get("FRP_MANAGER_DOCKER_CLI") or "").strip().strip('"')
+        if env_path:
+            candidates.append(env_path)
+        which = shutil.which("docker")
+        if which:
+            candidates.append(which)
+        if os.name == "nt":
+            program_files = os.environ.get("ProgramFiles") or r"C:\Program Files"
+            local_app = os.environ.get("LOCALAPPDATA") or ""
+            candidates.extend([
+                r"D:\Docker\resources\bin\docker.exe",
+                os.path.join(program_files, "Docker", "Docker", "resources", "bin", "docker.exe"),
+            ])
+            if local_app:
+                candidates.append(os.path.join(local_app, "Docker", "resources", "bin", "docker.exe"))
+        for raw in candidates:
+            raw = str(raw or "").strip().strip('"')
+            if not raw:
+                continue
+            try:
+                path = Path(raw).expanduser()
+                if path.is_file():
+                    return str(path)
+            except (OSError, ValueError):
+                pass
+            resolved = shutil.which(raw)
+            if resolved:
+                return resolved
+        return ""
+
+    def _find_docker_desktop(self, cli_path: str = "") -> str:
+        candidates: List[str] = []
+        env_path = str(os.environ.get("FRP_MANAGER_DOCKER_DESKTOP") or "").strip().strip('"')
+        if env_path:
+            candidates.append(env_path)
+        if os.name == "nt":
+            program_files = os.environ.get("ProgramFiles") or r"C:\Program Files"
+            local_app = os.environ.get("LOCALAPPDATA") or ""
+            candidates.append(r"D:\Docker\Docker Desktop.exe")
+            candidates.append(os.path.join(program_files, "Docker", "Docker", "Docker Desktop.exe"))
+            if local_app:
+                candidates.append(os.path.join(local_app, "Docker", "Docker Desktop.exe"))
+            if cli_path:
+                try:
+                    parents = list(Path(cli_path).resolve().parents)
+                    # 标准安装：...\Docker\resources\bin\docker.exe -> ...\Docker\Docker Desktop.exe
+                    for idx in (2, 1, 0):
+                        if idx < len(parents):
+                            candidates.append(str(parents[idx] / "Docker Desktop.exe"))
+                except (OSError, ValueError):
+                    pass
+        for raw in candidates:
+            raw = str(raw or "").strip().strip('"')
+            if not raw:
+                continue
+            try:
+                path = Path(raw).expanduser()
+                if path.is_file():
+                    return str(path)
+            except (OSError, ValueError):
+                pass
+        return ""
+
+    def _probe_docker(self) -> Dict[str, Any]:
+        cli = self._find_docker_cli()
+        desktop = self._find_docker_desktop(cli)
+        if not cli:
+            return self._docker_payload(desktop_path=desktop)
+        kwargs: Dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": DOCKER_PROBE_TIMEOUT,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run([cli, "info", "--format", "{{.ServerVersion}}"], **kwargs)
+        except subprocess.TimeoutExpired:
+            return self._docker_payload(
+                available=True, cli_path=cli, desktop_path=desktop,
+                reason="timeout", message="Docker 状态检查超时，Docker Desktop 可能仍在启动",
+            )
+        except Exception as exc:
+            return self._docker_payload(
+                available=True, cli_path=cli, desktop_path=desktop,
+                reason="error", message=f"Docker 查询失败：{exc}",
+            )
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
+        version_lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+        version = version_lines[0] if version_lines else ""
+        if proc.returncode == 0:
+            return self._docker_payload(
+                available=True, ready=True, version=version,
+                cli_path=cli, desktop_path=desktop, reason="ok",
+                message=("Docker 引擎已就绪" + (f"（{version}）" if version else "")),
+            )
+        detail = (stderr or stdout).strip()
+        lines = [ln.strip() for ln in detail.splitlines() if ln.strip()]
+        last_line = lines[-1] if lines else ""
+        lowered = detail.lower()
+        if any(needle in lowered for needle in (
+            "cannot connect", "failed to connect", "is the docker daemon running",
+            "daemon is not running", "dockerdesktoplunixengine", "open //./pipe",
+        )):
+            reason = "daemon_down"
+            message = "Docker Desktop 未运行（Docker 引擎未就绪）"
+        else:
+            reason = "error"
+            message = ("Docker 引擎不可用：" + last_line[:180]) if last_line else f"Docker info 返回退出码 {proc.returncode}"
+        return self._docker_payload(
+            available=True, version=version, cli_path=cli, desktop_path=desktop,
+            reason=reason, message=message,
+        )
+
+    def docker_status(self, force: bool = False) -> Dict[str, Any]:
+        now = time.time()
+        with self.lock:
+            cached = dict(self._docker_cache)
+            data = cached.get("data")
+            if not force and isinstance(data, dict) and (now - float(cached.get("timestamp") or 0)) < DOCKER_STATUS_CACHE_SECONDS:
+                return self._decorate_docker_status(data, cached=True)
+        with self._docker_status_lock:
+            now = time.time()
+            with self.lock:
+                cached = dict(self._docker_cache)
+                data = cached.get("data")
+                if not force and isinstance(data, dict) and (now - float(cached.get("timestamp") or 0)) < DOCKER_STATUS_CACHE_SECONDS:
+                    return self._decorate_docker_status(data, cached=True)
+            probed = self._probe_docker()
+            if not isinstance(probed, dict):
+                probed = self._docker_payload(reason="error", message="Docker 状态返回值无效")
+            probed = dict(probed)
+            probed["checked_at"] = probed.get("checked_at") or now_iso()
+            with self.lock:
+                self._docker_cache = {"timestamp": time.time(), "data": dict(probed)}
+            return self._decorate_docker_status(probed, cached=False)
+
+    def _launch_docker_desktop(self, path: str) -> None:
+        kwargs: Dict[str, Any] = {
+            "cwd": str(Path(path).resolve().parent),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            kwargs["start_new_session"] = True
+        subprocess.Popen([path], **kwargs)
+
+    def ensure_docker(self, timeout: Optional[float] = None, poll_interval: Optional[float] = None) -> Dict[str, Any]:
+        timeout_seconds = DOCKER_START_TIMEOUT if timeout is None else float(timeout)
+        poll_seconds = DOCKER_POLL_INTERVAL if poll_interval is None else float(poll_interval)
+        timeout_seconds = max(0.1, timeout_seconds)
+        poll_seconds = max(0.01, poll_seconds)
+        with self._docker_start_lock:
+            status = self.docker_status(force=True)
+            if status.get("ready"):
+                return {
+                    "ok": True,
+                    "already_running": True,
+                    "message": str(status.get("message") or "Docker 已就绪"),
+                    "docker": status,
+                }
+            if not status.get("available"):
+                return {"ok": False, "error": "未找到 Docker CLI，无法启动 Docker Desktop", "docker": status}
+            if os.name != "nt":
+                return {"ok": False, "error": "当前系统不支持由面板自动启动 Docker Desktop", "docker": status}
+            desktop = str(status.get("desktop_path") or "")
+            if not desktop or not Path(desktop).is_file():
+                return {
+                    "ok": False,
+                    "error": "Docker 未运行且未找到 Docker Desktop，可设置 FRP_MANAGER_DOCKER_DESKTOP 指定路径",
+                    "docker": status,
+                }
+            with self.lock:
+                self._docker_starting = True
+            raw: Dict[str, Any] = {}
+            try:
+                try:
+                    log_line("Docker 未运行，正在启动 Docker Desktop")
+                    self._launch_docker_desktop(desktop)
+                except Exception as exc:
+                    message = f"启动 Docker Desktop 失败：{exc}"
+                    log_line(message)
+                    raw = {"ok": False, "error": message, "docker": status}
+                    return raw
+                deadline = time.time() + timeout_seconds
+                last_status = status
+                while time.time() < deadline:
+                    if self._stop_event.is_set():
+                        break
+                    remaining = max(0.0, deadline - time.time())
+                    if self._stop_event.wait(min(poll_seconds, remaining)):
+                        break
+                    last_status = self.docker_status(force=True)
+                    if last_status.get("ready"):
+                        log_line(f"Docker Desktop 已启动，{last_status.get('message') or 'Docker 就绪'}")
+                        raw = {
+                            "ok": True,
+                            "started": True,
+                            "message": "Docker Desktop 已启动并可用",
+                            "docker": last_status,
+                        }
+                        return raw
+                if self._stop_event.is_set():
+                    message = "面板正在退出，已中止等待 Docker 就绪"
+                else:
+                    message = f"等待 Docker 就绪超时（{int(timeout_seconds + 0.5)} 秒）"
+                    if last_status.get("message"):
+                        message += f"：{last_status['message']}"
+                log_line(message)
+                raw = {"ok": False, "error": message, "docker": last_status}
+                return raw
+            finally:
+                with self.lock:
+                    self._docker_starting = False
+                if raw and isinstance(raw.get("docker"), dict):
+                    raw["docker"] = self._decorate_docker_status(raw["docker"], cached=False)
+
     # ---------------------- 本机项目管理 ----------------------
 
     def project_log_path(self, project: Dict[str, Any]) -> Path:
@@ -1685,7 +1963,7 @@ class Manager:
             pass
         return None
 
-    def project_status(self, project: Dict[str, Any]) -> Dict[str, Any]:
+    def project_status(self, project: Dict[str, Any], docker_info: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         pid_info = self._project_pid_info(project["id"])
         port = project.get("port")
         valid_port = isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
@@ -1693,6 +1971,10 @@ class Manager:
             port_res = self.probe_tcp("127.0.0.1", port, timeout=0.5)
         else:
             port_res = {"ok": False, "detail": "未配置端口", "ms": None}
+        requires_docker = bool(project.get("requires_docker"))
+        if requires_docker and not isinstance(docker_info, dict):
+            docker_info = self.docker_status()
+        docker_ready = bool((docker_info or {}).get("ready"))
         managed = pid_info is not None
         port_ok = bool(port_res.get("ok"))
         external = (not managed) and port_ok
@@ -1702,6 +1984,9 @@ class Manager:
         elif external:
             state = "external"
             state_label = "外部占用"
+        elif requires_docker and not docker_ready:
+            state = "waiting"
+            state_label = "等待 Docker" if (docker_info or {}).get("available") else "Docker 不可用"
         else:
             state = "stopped"
             state_label = "已停止"
@@ -1726,6 +2011,10 @@ class Manager:
             "port_ms": port_res.get("ms"),
             "related_tunnels": related,
             "log_path": str(self.project_log_path(project)),
+            "requires_docker": requires_docker,
+            "docker_ready": docker_ready if requires_docker else None,
+            "docker_message": str((docker_info or {}).get("message") or "") if requires_docker else "",
+            "waiting_for": "docker" if state == "waiting" else "",
         })
         return out
 
@@ -1734,8 +2023,9 @@ class Manager:
             projects = [dict(p) for p in self.projects]
         if not projects:
             return []
+        docker_info = self.docker_status() if any(p.get("requires_docker") for p in projects) else None
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-            return list(pool.map(self.project_status, projects))
+            return list(pool.map(lambda p: self.project_status(p, docker_info), projects))
 
     def _reset_project_attempt(self, project_id: str) -> None:
         with self.lock:
@@ -1770,6 +2060,18 @@ class Manager:
         if not command:
             self._bump_project_attempt(project["id"])
             return {"ok": False, "error": "启动命令为空"}
+        docker_res: Optional[Dict[str, Any]] = None
+        if project.get("requires_docker"):
+            docker_res = self.ensure_docker()
+            if not docker_res.get("ok"):
+                self._bump_project_attempt(project["id"])
+                reason = str(docker_res.get("error") or "Docker 未就绪")
+                log_line(f"项目 {project['name']} 无法启动：{reason}")
+                return {
+                    "ok": False,
+                    "error": f"Docker 未就绪，无法启动「{project['name']}」：{reason}",
+                    "docker": docker_res.get("docker"),
+                }
 
         log_path = self.project_log_path(project)
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1830,7 +2132,13 @@ class Manager:
             log_line(f"保存项目 PID 失败：{exc}")
         self._reset_project_attempt(project["id"])
         log_line(f"启动项目 {project['name']} pid={proc.pid}")
-        return {"ok": True, "message": f"已启动「{project['name']}」（PID {proc.pid}）", "pid": proc.pid}
+        message = f"已启动「{project['name']}」（PID {proc.pid}）"
+        if docker_res and docker_res.get("started"):
+            message = f"已先启动 Docker Desktop；{message}"
+        result: Dict[str, Any] = {"ok": True, "message": message, "pid": proc.pid}
+        if docker_res:
+            result["docker"] = docker_res.get("docker")
+        return result
 
     def stop_project(self, project_id: str, manual: bool = True, quiet: bool = False) -> Dict[str, Any]:
         with self.lock:
@@ -2020,6 +2328,8 @@ class Manager:
         with self.lock:
             tunnels = [dict(t) for t in self.tunnels]
             projects = [dict(p) for p in self.projects]
+        # 非 Docker 项目先处理，Docker 依赖项目靠后；首个依赖项目会在启动前确保 Docker 就绪
+        projects.sort(key=lambda p: 1 if p.get("requires_docker") else 0)
         now = time.time()
         if tunnels:
             procs = self.list_frpc_processes(fresh=True)
@@ -2223,9 +2533,10 @@ class Manager:
             tunnels = [dict(t) for t in self.tunnels]
             projects = [dict(p) for p in self.projects]
         all_procs = self.list_frpc_processes(fresh=True)
+        docker_info = self.docker_status()
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
             statuses = list(pool.map(lambda t: self.tunnel_status(t, all_procs), tunnels))
-            project_statuses = list(pool.map(self.project_status, projects)) if projects else []
+            project_statuses = list(pool.map(lambda p: self.project_status(p, docker_info), projects)) if projects else []
         summary = {
             "total": len(statuses),
             "running": sum(1 for t in statuses if t.get("running")),
@@ -2262,6 +2573,7 @@ class Manager:
             "summary": summary,
             "unmanaged": unmanaged_info,
             "autostart": autostart,
+            "docker": docker_info,
             "server": server_cached,
             "paths": {
                 "data_dir": str(self.data_dir),
@@ -3235,6 +3547,17 @@ class Handler(BaseHTTPRequestHandler):
         payload.update(extra)
         self._send_json(payload, status)
 
+    def _discard_body(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except Exception:
+            length = 0
+        if 0 < length <= 2 * 1024 * 1024:
+            try:
+                self.rfile.read(length)
+            except Exception:
+                pass
+
     def _read_json(self) -> Optional[Dict[str, Any]]:
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -3344,6 +3667,10 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/autostart":
                     self._send_json({"ok": True, "autostart": self.manager.autostart_status()})
                     return
+                if path == "/api/docker/status":
+                    force = (query.get("force") or ["0"])[0] in ("1", "true", "yes")
+                    self._send_json({"ok": True, "docker": self.manager.docker_status(force=force)})
+                    return
                 if path == "/api/server/status":
                     force = (query.get("force") or ["0"])[0] in ("1", "true", "yes")
                     self._send_json(self.manager.server_status(force=force))
@@ -3405,10 +3732,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_login()
                 return
             if method == "POST" and path == "/api/auth/logout":
+                self._discard_body()
                 mgr.sessions.revoke(self._session_token())
                 self._send_json({"ok": True, "message": "已退出登录"}, 200, {"Set-Cookie": self._clear_cookie_header()})
                 return
-            if not self._require_auth():
+            if not self._is_authenticated():
+                # 未登录时也要读完请求体，避免 Windows 关闭带未读数据的连接产生 RST
+                self._discard_body()
+                self._require_auth()
                 return
             try:
                 payload = self._read_json() or {}
@@ -3423,6 +3754,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json({"ok": True, "message": "访问密钥已更新，其他设备需使用新密钥重新登录"})
                 else:
                     self._send_error_json(message, 400)
+                return
+            if method == "POST" and path == "/api/docker/start":
+                res = mgr.ensure_docker()
+                self._send_json(res, 200 if res.get("ok") else 400)
                 return
 
             if method == "POST" and path == "/api/tunnels":

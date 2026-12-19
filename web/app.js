@@ -74,6 +74,7 @@
     serverLoadedAt: 0,
     busy: new Set(),
     projectBusy: new Set(),
+    dockerBusy: false,
     bulkBusy: false,
     modal: null,
     confirmResolve: null,
@@ -531,15 +532,17 @@
   function projectRow(p) {
     const busy = state.projectBusy.has(p.id);
     const st = p.state || 'stopped';
-    const rowCls = st === 'running' ? 'running' : (st === 'starting' || st === 'external' ? 'warn' : 'stopped');
-    const dotCls = st === 'running' ? 'ok' : (st === 'starting' || st === 'external' ? 'warn' : 'idle');
+    const waiting = st === 'waiting';
+    const rowCls = st === 'running' ? 'running' : (st === 'starting' || st === 'external' || waiting ? 'warn' : 'stopped');
+    const dotCls = st === 'running' ? 'ok' : (st === 'starting' || st === 'external' || waiting ? 'warn' : 'idle');
     let actionBtn;
     if (p.managed) {
       actionBtn = '<button class="btn small ghost" type="button" data-pact="stop" data-id="' + esc(p.id) + '"' + (busy ? ' disabled' : '') + ' title="停止由面板启动的进程">' + icon('stop') + '停止</button>';
     } else if (p.external) {
       actionBtn = '<button class="btn small ghost" type="button" disabled title="端口被面板之外的程序占用，面板无法停止它">' + icon('alert') + '外部占用</button>';
     } else {
-      actionBtn = '<button class="btn small primary" type="button" data-pact="start" data-id="' + esc(p.id) + '"' + (busy ? ' disabled' : '') + ' title="启动这个项目">' + icon('play') + '启动</button>';
+      const startTitle = p.requires_docker ? '启动这个项目（会先确保 Docker 就绪）' : '启动这个项目';
+      actionBtn = '<button class="btn small primary" type="button" data-pact="start" data-id="' + esc(p.id) + '"' + (busy ? ' disabled' : '') + ' title="' + startTitle + '">' + icon('play') + '启动</button>';
     }
     const meta = [];
     if (p.pid) meta.push('<span class="pid-tag">PID ' + esc(p.pid) + '</span>');
@@ -551,6 +554,10 @@
     (p.related_tunnels || []).forEach(function (t) {
       meta.push('<span class="adopt-tag" title="本机端口对应的隧道">→ ' + esc(t.name) + '</span>');
     });
+    if (p.requires_docker) {
+      const dockerTip = p.docker_ready ? '启动前会确认 Docker 已就绪' : (p.docker_message || '启动前会先拉起 Docker Desktop 并等待引擎就绪');
+      meta.push('<span class="adopt-tag docker-dependency-tag' + (p.docker_ready ? '' : ' waiting') + '" title="' + esc(dockerTip) + '">依赖 Docker</span>');
+    }
     if (p.managed && st === 'starting') meta.push('<span class="adopt-tag">等待端口就绪…</span>');
     if (p.external) meta.push('<span class="adopt-tag">端口被其他程序占用</span>');
     if (busy) meta.push('<span class="adopt-tag">处理中…</span>');
@@ -583,9 +590,45 @@
       '</article>';
   }
 
+  function renderProjectDocker() {
+    if (!state.data) return;
+    const info = state.data.docker || {};
+    const badge = $('#project-docker-status');
+    const btn = $('#start-docker-btn');
+    const active = state.dockerBusy || !!info.starting;
+    let cls = 'idle';
+    let label = 'Docker 未检测';
+    if (active) {
+      cls = 'warn';
+      label = 'Docker 启动中…';
+    } else if (info.ready) {
+      cls = 'ok';
+      label = 'Docker 已就绪';
+    } else if (info.available) {
+      cls = 'warn';
+      label = 'Docker 未运行';
+    } else {
+      label = 'Docker 不可用';
+    }
+    if (badge) {
+      badge.className = 'docker-status ' + cls;
+      badge.textContent = label;
+      badge.title = info.message || '本机 Docker Desktop 状态';
+    }
+    if (btn) {
+      const canStart = !state.dockerBusy && !info.starting && !!info.available && !info.ready;
+      btn.disabled = !canStart;
+      btn.classList.toggle('spinning', active);
+      const text = active ? '启动中…' : (info.ready ? '已就绪' : (info.available ? '启动 Docker' : '未找到 Docker'));
+      btn.innerHTML = icon(active ? 'refresh' : (info.ready ? 'check' : 'play')) + '<span>' + text + '</span>';
+      btn.title = info.ready ? 'Docker 引擎已就绪' : (info.message || '启动 Docker Desktop 并等待引擎就绪');
+    }
+  }
+
   function renderProjects() {
     const list = $('#project-list');
     if (!list || !state.data) return;
+    renderProjectDocker();
     const projects = state.data.projects || [];
     const sub = $('#project-sub');
     const activeCount = projects.filter(function (p) { return p.active; }).length;
@@ -598,6 +641,21 @@
       return;
     }
     list.innerHTML = projects.map(projectRow).join('');
+  }
+
+  async function startDocker() {
+    if (state.dockerBusy) return;
+    state.dockerBusy = true;
+    renderProjectDocker();
+    try {
+      const res = await api('/api/docker/start', { method: 'POST', body: {} });
+      toast(res.message || 'Docker 已启动', 'ok', 4200);
+    } catch (e) {
+      toast(e.message || '启动 Docker 失败', 'error', 7000);
+    } finally {
+      state.dockerBusy = false;
+      await loadState();
+    }
   }
 
   async function runProjectAction(id, act) {
@@ -676,6 +734,7 @@
             '<span class="hint">前台长期运行的命令（Windows 下通过 cmd /c 执行并隐藏窗口）；不要用 start 等立即返回的写法，否则只能靠端口判断状态</span></div>' +
           '<div class="field full"><label for="p-note">备注（可选）</label>' +
             '<input id="p-note" class="input" type="text" maxlength="200" value="' + esc(isEdit ? p.note : '') + '"></div>' +
+          '<div class="field"><label class="check-row"><input type="checkbox" id="p-requires-docker"' + ((isEdit && p.requires_docker) ? ' checked' : '') + '><span>依赖 Docker<span class="hint">启动前确保 Docker Desktop 就绪；未运行会先拉起并等待引擎可用</span></span></label></div>' +
           '<div class="field"><label class="check-row"><input type="checkbox" id="p-autostart"' + ((isEdit && p.auto_start) ? ' checked' : '') + '><span>开机自启<span class="hint">面板启动时自动拉起该项目（失败按 3 / 10 / 30 / 60 / 120 秒退避重试）</span></span></label></div>' +
           '<div class="field"><label class="check-row"><input type="checkbox" id="p-after" checked><span>' + (isEdit && p.managed ? '保存后立即重启' : '保存后立即启动') + '</span></label></div>' +
         '</div>' +
@@ -699,6 +758,7 @@
         command: $('#p-command').value.trim(),
         port: $('#p-port').value.trim(),
         note: $('#p-note').value.trim(),
+        requires_docker: $('#p-requires-docker').checked,
         auto_start: $('#p-autostart').checked,
       };
       const after = $('#p-after').checked;
@@ -1865,6 +1925,8 @@
       btn.disabled = false;
     });
     $('#add-btn').addEventListener('click', function () { openTunnelModal(null); });
+    const startDockerBtn = $('#start-docker-btn');
+    if (startDockerBtn) startDockerBtn.addEventListener('click', startDocker);
     const addProjectBtn = $('#add-project-btn');
     if (addProjectBtn) addProjectBtn.addEventListener('click', function () { openProjectModal(null); });
     const projectListEl = $('#project-list');
@@ -1970,6 +2032,8 @@
   function init() {
     $('#refresh-btn').innerHTML = icon('refresh');
     $('#add-btn').innerHTML = icon('plus') + '<span>新增隧道</span>';
+    const startDockerBtnInit = $('#start-docker-btn');
+    if (startDockerBtnInit) startDockerBtnInit.innerHTML = icon('play') + '<span>启动 Docker</span>';
     const addProjectBtnInit = $('#add-project-btn');
     if (addProjectBtnInit) addProjectBtnInit.innerHTML = icon('plus') + '<span>新增项目</span>';
     $('#server-refresh-btn').innerHTML = icon('refresh');
