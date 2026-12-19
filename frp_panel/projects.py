@@ -5,6 +5,9 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import re
+import shlex
+import shutil
 import subprocess
 import time
 import uuid
@@ -22,6 +25,127 @@ from .utils import (
     log_line,
     now_iso,
 )
+
+
+PROJECT_PROCESS_CACHE_SECONDS = 4.0
+PROJECT_PROCESS_QUERY_TIMEOUT = 8.0
+_PATH_SUFFIXES = {
+    ".exe", ".com", ".bat", ".cmd", ".ps1", ".py", ".pyw", ".js", ".mjs",
+    ".cjs", ".jar", ".sh", ".rb", ".php", ".pl", ".go",
+}
+
+
+def _split_command_line(command: str) -> List[str]:
+    raw = str(command or "").strip()
+    if not raw:
+        return []
+    try:
+        parts = shlex.split(raw, posix=(os.name != "nt"))
+    except ValueError:
+        pattern = r"""("[^"]*"|'[^']*'|\S+)"""
+        parts = [m[0] for m in re.findall(pattern, raw)]
+    out: List[str] = []
+    for part in parts:
+        token = str(part).strip()
+        if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
+            token = token[1:-1]
+        if token:
+            out.append(token)
+    return out
+
+
+def _normalize_executable_name(token: str) -> str:
+    raw = str(token or "").strip().strip("\"'")
+    if not raw:
+        return ""
+    name = Path(raw.replace("\\", "/")).name.lower()
+    for ext in (".exe", ".com", ".bat", ".cmd"):
+        if name.endswith(ext):
+            name = name[:-len(ext)]
+            break
+    if re.match(r"^(?:python(?:w)?|py(?:w)?|python3(?:\.\d+)*w?)$", name):
+        return "python"
+    if name == "nodejs":
+        return "node"
+    return name
+
+
+def _resolve_command_path(token: str, work_dir: str = "") -> str:
+    raw = str(token or "").strip().strip("\"'")
+    if not raw:
+        return ""
+    raw = os.path.expandvars(os.path.expanduser(raw))
+    path = Path(raw)
+    if not path.is_absolute() and work_dir:
+        path = Path(work_dir) / path
+    try:
+        return os.path.normcase(os.path.abspath(str(path)))
+    except Exception:
+        return os.path.normcase(raw)
+
+
+def _looks_like_path_token(token: str) -> bool:
+    raw = str(token or "").strip().strip("\"'")
+    if not raw or raw.startswith("-"):
+        return False
+    if "\\" in raw or "/" in raw:
+        return True
+    return Path(raw).suffix.lower() in _PATH_SUFFIXES
+
+
+def _command_matches_project(project: Dict[str, Any], proc: Dict[str, Any]) -> bool:
+    """判断进程命令行是否对应项目配置的启动命令。"""
+    configured = _split_command_line(str(project.get("command") or ""))
+    if not configured:
+        return False
+    work_dir = str(project.get("work_dir") or "")
+    actual_tokens = _split_command_line(str(proc.get("command_line") or ""))
+    exe_path = str(proc.get("executable_path") or "")
+
+    actual_paths = set()
+    if exe_path:
+        actual_paths.add(_resolve_command_path(exe_path, work_dir))
+    for token in actual_tokens:
+        if _looks_like_path_token(token):
+            actual_paths.add(_resolve_command_path(token, work_dir))
+
+    actual_basenames = set()
+    for token in actual_tokens:
+        if _looks_like_path_token(token) or token == actual_tokens[0]:
+            name = Path(token.replace("\\", "/")).name.lower()
+            if name:
+                actual_basenames.add(name)
+    if exe_path:
+        name = Path(exe_path.replace("\\", "/")).name.lower()
+        if name:
+            actual_basenames.add(name)
+    proc_name = str(proc.get("name") or "")
+    if proc_name:
+        name = Path(proc_name.replace("\\", "/")).name.lower()
+        if name:
+            actual_basenames.add(name)
+
+    # 启动命令带有脚本/配置文件时，优先按这些强特征匹配；可兼容 python.exe 与 pythonw.exe 的差异。
+    configured_paths = [
+        token for token in configured[1:]
+        if _looks_like_path_token(token) and not token.startswith("-")
+    ]
+    if configured_paths:
+        for token in configured_paths:
+            if _resolve_command_path(token, work_dir) in actual_paths:
+                return True
+            base = Path(token.replace("\\", "/")).name.lower()
+            if base and base in actual_basenames:
+                return True
+        return False
+
+    # 只有可执行程序时，按可执行路径或规范化后的程序名匹配。
+    cfg_path = _resolve_command_path(configured[0], work_dir)
+    if cfg_path and cfg_path in actual_paths:
+        return True
+    cfg_name = _normalize_executable_name(configured[0])
+    actual_names = {_normalize_executable_name(name) for name in actual_basenames}
+    return bool(cfg_name and cfg_name in actual_names)
 
 
 class ProjectMixin:
@@ -109,7 +233,242 @@ class ProjectMixin:
             pass
         return None
 
-    def project_status(self, project: Dict[str, Any], docker_info: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def _invalidate_project_process_cache(self) -> None:
+        with self.lock:
+            self._project_process_cache = {"timestamp": 0.0, "data": {}}
+
+    def _project_process_snapshot(self, force: bool = False) -> Dict[int, List[Dict[str, Any]]]:
+        now = time.time()
+        with self.lock:
+            cache = dict(self._project_process_cache)
+            if not force and (now - float(cache.get("timestamp") or 0)) < PROJECT_PROCESS_CACHE_SECONDS:
+                return cache.get("data") or {}
+            ports = sorted({
+                int(p["port"])
+                for p in self.projects
+                if isinstance(p.get("port"), int)
+                and not isinstance(p.get("port"), bool)
+                and 1 <= int(p["port"]) <= 65535
+            })
+        with self._project_process_lock:
+            now = time.time()
+            with self.lock:
+                cache = dict(self._project_process_cache)
+                if not force and (now - float(cache.get("timestamp") or 0)) < PROJECT_PROCESS_CACHE_SECONDS:
+                    return cache.get("data") or {}
+            data = self._discover_project_listeners(ports) if ports else {}
+            with self.lock:
+                self._project_process_cache = {"timestamp": time.time(), "data": data}
+            return data
+
+    def _discover_project_listeners(self, ports: List[int]) -> Dict[int, List[Dict[str, Any]]]:
+        if not ports:
+            return {}
+        if os.name == "nt":
+            return self._discover_project_listeners_windows(ports)
+        return self._discover_project_listeners_posix(ports)
+
+    @staticmethod
+    def _discover_project_listeners_windows(ports: List[int]) -> Dict[int, List[Dict[str, Any]]]:
+        port_set = {int(p) for p in ports}
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            netstat = subprocess.run(
+                ["netstat", "-ano", "-p", "tcp"],
+                capture_output=True, text=True, encoding="oem", errors="replace",
+                timeout=4, creationflags=creationflags,
+            )
+        except Exception:
+            return {}
+        listeners: List[Dict[str, int]] = []
+        seen_pairs = set()
+        for line in (netstat.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) < 5 or parts[0].upper() != "TCP":
+                continue
+            if parts[3].upper() != "LISTENING" and parts[3] not in ("0.0.0.0:0", "[::]:0"):
+                continue
+            try:
+                port = int(parts[1].rsplit(":", 1)[1])
+            except Exception:
+                continue
+            pid = as_int(parts[4], 0) or 0
+            if port not in port_set or pid <= 0 or (port, pid) in seen_pairs:
+                continue
+            seen_pairs.add((port, pid))
+            listeners.append({"port": port, "pid": pid})
+        if not listeners:
+            return {}
+
+        pids = sorted({item["pid"] for item in listeners})
+        ids_arg = ",".join(str(pid) for pid in pids)
+        script = (
+            "$ErrorActionPreference='SilentlyContinue';"
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+            f"$ids=@({ids_arg});"
+            "$filter=($ids | ForEach-Object { 'ProcessId=' + $_ }) -join ' OR ';"
+            "$procs=Get-CimInstance Win32_Process -Filter $filter | Select-Object ProcessId,Name,ExecutablePath,CommandLine;"
+            "@($procs | ForEach-Object {[pscustomobject]@{pid=[int]$_.ProcessId;name=[string]$_.Name;exe=[string]$_.ExecutablePath;cmdline=[string]$_.CommandLine}}) | ConvertTo-Json -Depth 3 -Compress"
+        )
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=PROJECT_PROCESS_QUERY_TIMEOUT, creationflags=creationflags,
+            )
+        except Exception:
+            return {}
+        stdout = (proc.stdout or "").lstrip("\ufeff").strip()
+        if not stdout:
+            return {}
+        try:
+            data = json.loads(stdout)
+        except Exception:
+            return {}
+        raw_processes = data if isinstance(data, list) else [data]
+        by_pid: Dict[int, Dict[str, Any]] = {}
+        for item in raw_processes:
+            if not isinstance(item, dict):
+                continue
+            pid = as_int(item.get("pid"), 0) or 0
+            if pid > 0:
+                by_pid[pid] = {
+                    "pid": pid,
+                    "name": str(item.get("name") or ""),
+                    "executable_path": str(item.get("exe") or ""),
+                    "command_line": str(item.get("cmdline") or ""),
+                }
+        out: Dict[int, List[Dict[str, Any]]] = {}
+        for item in listeners:
+            port = item["port"]
+            pid = item["pid"]
+            info = dict(by_pid.get(pid) or {"pid": pid, "name": "", "executable_path": "", "command_line": ""})
+            bucket = out.setdefault(port, [])
+            if not any(existing.get("pid") == pid for existing in bucket):
+                bucket.append(info)
+        return out
+
+    def _discover_project_listeners_posix(self, ports: List[int]) -> Dict[int, List[Dict[str, Any]]]:
+        port_set = {int(p) for p in ports}
+        found: Dict[int, List[int]] = {}
+
+        def add(port: int, pid: int) -> None:
+            if port not in port_set or pid <= 0:
+                return
+            bucket = found.setdefault(port, [])
+            if pid not in bucket:
+                bucket.append(pid)
+
+        ss_bin = shutil.which("ss")
+        if ss_bin:
+            try:
+                proc = subprocess.run([ss_bin, "-ltnpH"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=4)
+                for line in (proc.stdout or "").splitlines():
+                    parts = line.split()
+                    if len(parts) < 5:
+                        continue
+                    try:
+                        port = int(parts[3].rsplit(":", 1)[1])
+                    except Exception:
+                        continue
+                    match = re.search(r"pid=(\d+)", line)
+                    if match:
+                        add(port, int(match.group(1)))
+            except Exception:
+                pass
+        if not found:
+            lsof_bin = shutil.which("lsof")
+            if lsof_bin:
+                for port in sorted(port_set):
+                    try:
+                        proc = subprocess.run(
+                            [lsof_bin, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=4,
+                        )
+                        for line in (proc.stdout or "").splitlines():
+                            if line.startswith("p") and line[1:].isdigit():
+                                add(port, int(line[1:]))
+                    except Exception:
+                        continue
+        out: Dict[int, List[Dict[str, Any]]] = {}
+        for port, pids in found.items():
+            for pid in pids:
+                info = self._posix_process_details(pid)
+                if info:
+                    out.setdefault(port, []).append(info)
+        return out
+
+    @staticmethod
+    def _posix_process_details(pid: int) -> Optional[Dict[str, Any]]:
+        exe = ""
+        cmdline = ""
+        try:
+            exe = str(Path(f"/proc/{pid}/exe").resolve())
+        except Exception:
+            pass
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+            parts = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+            if parts:
+                cmdline = shlex.join(parts)
+                if not exe:
+                    exe = parts[0]
+        except Exception:
+            try:
+                proc = subprocess.run(
+                    ["ps", "-o", "command=", "-p", str(pid)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3,
+                )
+                cmdline = (proc.stdout or "").strip()
+                tokens = _split_command_line(cmdline)
+                if tokens and not exe:
+                    exe = tokens[0]
+            except Exception:
+                pass
+        if not exe and not cmdline:
+            return None
+        return {
+            "pid": int(pid),
+            "name": Path(exe.replace("\\", "/")).name if exe else "",
+            "executable_path": exe,
+            "command_line": cmdline,
+        }
+
+    def _adopted_project_process(
+        self,
+        project: Dict[str, Any],
+        process_snapshot: Optional[Dict[int, List[Dict[str, Any]]]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        port = project.get("port")
+        if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+            return None
+        snapshot = process_snapshot if isinstance(process_snapshot, dict) else self._project_process_snapshot()
+        listeners = snapshot.get(port) or []
+        if not listeners:
+            return None
+        tracked = set()
+        with self.lock:
+            for info in self._project_pids.values():
+                pid = as_int(info.get("pid"), 0) or 0
+                if pid > 0:
+                    tracked.add(pid)
+        own_pid = os.getpid()
+        for proc in listeners:
+            pid = as_int(proc.get("pid"), 0) or 0
+            if pid <= 0 or pid == own_pid or pid in tracked:
+                continue
+            if _command_matches_project(project, proc):
+                out = dict(proc)
+                out["pid"] = pid
+                return out
+        return None
+
+    def project_status(
+        self,
+        project: Dict[str, Any],
+        docker_info: Optional[Dict[str, Any]] = None,
+        process_snapshot: Optional[Dict[int, List[Dict[str, Any]]]] = None,
+    ) -> Dict[str, Any]:
         pid_info = self._project_pid_info(project["id"])
         port = project.get("port")
         valid_port = isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
@@ -117,12 +476,17 @@ class ProjectMixin:
             port_res = self.probe_tcp("127.0.0.1", port, timeout=0.5)
         else:
             port_res = {"ok": False, "detail": "未配置端口", "ms": None}
+        port_ok = bool(port_res.get("ok"))
+        adopted_info = None
+        if pid_info is None and valid_port and port_ok:
+            adopted_info = self._adopted_project_process(project, process_snapshot)
         requires_docker = bool(project.get("requires_docker"))
         if requires_docker and not isinstance(docker_info, dict):
             docker_info = self.docker_status()
         docker_ready = bool((docker_info or {}).get("ready"))
-        managed = pid_info is not None
-        port_ok = bool(port_res.get("ok"))
+        managed = pid_info is not None or adopted_info is not None
+        adopted = adopted_info is not None
+        effective_pid = pid_info["pid"] if pid_info else (adopted_info.get("pid") if adopted_info else None)
         external = (not managed) and port_ok
         if managed:
             state = "running" if (not valid_port or port_ok) else "starting"
@@ -146,10 +510,13 @@ class ProjectMixin:
             ]
         out = dict(project)
         out.update({
-            "pid": pid_info["pid"] if pid_info else None,
+            "pid": effective_pid,
             "managed": managed,
+            "adopted": adopted,
             "external": external,
             "active": managed or external,
+            "process_name": str((adopted_info or {}).get("name") or ""),
+            "process_command": str((adopted_info or {}).get("command_line") or ""),
             "state": state,
             "state_label": state_label,
             "port_ok": port_ok,
@@ -193,9 +560,18 @@ class ProjectMixin:
         if not project:
             return {"ok": False, "error": f"未找到项目：{project_id}"}
         status = self.project_status(project)
+        if status.get("external"):
+            status = self.project_status(project, process_snapshot=self._project_process_snapshot(force=True))
         if status.get("managed"):
             self._reset_project_attempt(project["id"])
-            return {"ok": True, "message": f"「{project['name']}」已在运行（PID {status['pid']}）", "pid": status["pid"], "already_running": True}
+            if status.get("adopted"):
+                message = f"「{project['name']}」已由面板接管运行（PID {status['pid']}）"
+            else:
+                message = f"「{project['name']}」已在运行（PID {status['pid']}）"
+            return {
+                "ok": True, "message": message, "pid": status["pid"],
+                "already_running": True, "adopted": bool(status.get("adopted")),
+            }
         if status.get("external"):
             return {"ok": False, "error": f"端口 {project.get('port')} 已被其他程序占用，未重复启动"}
         work_dir = Path(str(project.get("work_dir") or ""))
@@ -277,6 +653,7 @@ class ProjectMixin:
         except Exception as exc:
             log_line(f"保存项目 PID 失败：{exc}")
         self._reset_project_attempt(project["id"])
+        self._invalidate_project_process_cache()
         log_line(f"启动项目 {project['name']} pid={proc.pid}")
         message = f"已启动「{project['name']}」（PID {proc.pid}）"
         if docker_res and docker_res.get("started"):
@@ -295,13 +672,18 @@ class ProjectMixin:
         if not project:
             return {"ok": False, "error": f"未找到项目：{project_id}"}
         pid_info = self._project_pid_info(project["id"])
+        adopted = False
         if not pid_info:
-            with self.lock:
-                self._project_popen.pop(project["id"], None)
-            status = self.project_status(project)
-            if status.get("external"):
-                return {"ok": False, "error": f"端口 {project.get('port')} 正被面板之外的进程占用，面板无法停止它"}
-            return {"ok": True, "message": f"「{project['name']}」当前未运行", "pids": []}
+            status = self.project_status(project, process_snapshot=self._project_process_snapshot(force=True))
+            if status.get("adopted"):
+                pid_info = {"pid": status["pid"], "started_at": "", "adopted": True}
+                adopted = True
+            else:
+                with self.lock:
+                    self._project_popen.pop(project["id"], None)
+                if status.get("external"):
+                    return {"ok": False, "error": f"端口 {project.get('port')} 正被面板之外的进程占用，面板无法停止它"}
+                return {"ok": True, "message": f"「{project['name']}」当前未运行", "pids": []}
         pid = pid_info["pid"]
         proc = self._project_popen.get(project["id"])
         try:
@@ -330,9 +712,12 @@ class ProjectMixin:
             self._save_project_pids()
         except Exception:
             pass
+        self._invalidate_project_process_cache()
         if not quiet:
-            log_line(f"停止项目 {project['name']} pid={pid}")
-        return {"ok": True, "message": f"已停止「{project['name']}」", "pids": [pid]}
+            suffix = "（已接管）" if adopted else ""
+            log_line(f"停止项目 {project['name']} pid={pid}{suffix}")
+        message = f"已停止「{project['name']}」" + ("（已接管进程）" if adopted else "")
+        return {"ok": True, "message": message, "pids": [pid], "adopted": adopted}
 
     def restart_project(self, project_id: str) -> Dict[str, Any]:
         with self.lock:
@@ -369,20 +754,38 @@ class ProjectMixin:
             existing = self._find_project(project_id)
             if not existing:
                 return {"ok": False, "error": f"未找到项目：{project_id}"}
+            existing_copy = dict(existing)
             updated = normalize_project(payload, existing)
             updated["id"] = existing["id"]
             updated["created_at"] = existing.get("created_at") or now_iso()
             errors = validate_project(updated, self.projects)
             if errors:
                 return {"ok": False, "error": "；".join(errors), "errors": errors}
-            running_before = self._project_pid_info(existing["id"]) is not None
+        running_before = self._project_pid_info(existing_copy["id"]) is not None
+        if not running_before:
+            port = existing_copy.get("port")
+            if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
+                if self.probe_tcp("127.0.0.1", port, timeout=0.3).get("ok"):
+                    running_before = self._adopted_project_process(
+                        existing_copy, self._project_process_snapshot(force=True)
+                    ) is not None
+        should_restart = running_before and as_bool(payload.get("restart"), False)
+        if should_restart:
+            # 先用旧配置停止原进程，再保存新配置并重新启动，避免编辑命令后无法识别旧进程。
+            stop_res = self.stop_project(project_id, manual=False, quiet=True)
+            if not stop_res.get("ok"):
+                return {"ok": False, "error": f"停止旧进程失败，未保存配置：{stop_res.get('error')}"}
+        with self.lock:
+            existing = self._find_project(project_id)
+            if not existing:
+                return {"ok": False, "error": f"未找到项目：{project_id}"}
             idx = self.projects.index(existing)
             self.projects[idx] = updated
             self._save_projects()
         log_line(f"更新项目 {updated['name']}")
         result: Dict[str, Any] = {"ok": True, "message": f"已保存「{updated['name']}」", "project": updated, "restart_required": bool(running_before)}
-        if running_before and as_bool(payload.get("restart"), False):
-            res = self.restart_project(updated["id"])
+        if should_restart:
+            res = self.start_project(updated["id"])
             if not res.get("ok"):
                 result["ok"] = False
                 result["error"] = f"配置已保存，但重启失败：{res.get('error')}"
@@ -397,7 +800,10 @@ class ProjectMixin:
             project = dict(existing) if existing else None
         if not project:
             return {"ok": False, "error": f"未找到项目：{project_id}"}
-        if self._project_pid_info(project["id"]):
+        status = self.project_status(project)
+        if status.get("external"):
+            status = self.project_status(project, process_snapshot=self._project_process_snapshot(force=True))
+        if status.get("managed"):
             stop_res = self.stop_project(project["id"], manual=True, quiet=True)
             if not stop_res.get("ok"):
                 return {"ok": False, "error": f"删除前停止项目失败：{stop_res.get('error')}"}
@@ -411,6 +817,7 @@ class ProjectMixin:
             self._save_project_pids()
         except Exception:
             pass
+        self._invalidate_project_process_cache()
         log_line(f"删除项目 {project['name']}")
         return {"ok": True, "message": f"已删除项目「{project['name']}」"}
 

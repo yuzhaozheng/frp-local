@@ -537,7 +537,8 @@
     const dotCls = st === 'running' ? 'ok' : (st === 'starting' || st === 'external' || waiting ? 'warn' : 'idle');
     let actionBtn;
     if (p.managed) {
-      actionBtn = '<button class="btn small ghost" type="button" data-pact="stop" data-id="' + esc(p.id) + '"' + (busy ? ' disabled' : '') + ' title="停止由面板启动的进程">' + icon('stop') + '停止</button>';
+      const stopTitle = p.adopted ? '停止已接管的外部进程（PID ' + p.pid + '）' : '停止由面板启动的进程';
+      actionBtn = '<button class="btn small ghost" type="button" data-pact="stop" data-id="' + esc(p.id) + '"' + (busy ? ' disabled' : '') + ' title="' + esc(stopTitle) + '">' + icon('stop') + '停止</button>';
     } else if (p.external) {
       actionBtn = '<button class="btn small ghost" type="button" disabled title="端口被面板之外的程序占用，面板无法停止它">' + icon('alert') + '外部占用</button>';
     } else {
@@ -546,6 +547,10 @@
     }
     const meta = [];
     if (p.pid) meta.push('<span class="pid-tag">PID ' + esc(p.pid) + '</span>');
+    if (p.adopted) {
+      const adoptedTip = '该进程由外部正常启动，面板已根据端口与命令行匹配接管；可直接停止或重启';
+      meta.push('<span class="adopt-tag adopted-tag" title="' + esc(adoptedTip) + '">已接管 · ' + esc(p.process_name || '外部进程') + '</span>');
+    }
     if (p.port) {
       meta.push('<span class="pid-tag ' + (p.port_ok ? '' : 'stopped-tag') + '" title="' + esc(p.port_detail || '') + '">端口 ' + esc(p.port) + ' · ' + (p.port_ok ? '可连通' : '未监听') + '</span>');
     } else {
@@ -692,7 +697,7 @@
   async function deleteProject(p) {
     const ok = await confirmDialog({
       title: '删除项目「' + p.name + '」',
-      message: '将停止由面板启动的该项目进程（若有）并删除项目记录；日志文件保留。此操作不可撤销。',
+      message: '将停止由面板启动或已接管的该项目进程（若有）并删除项目记录；日志文件保留。此操作不可撤销。',
       confirmText: '删除项目',
       danger: true,
     });
@@ -803,9 +808,12 @@
   }
 
   function openProjectLogs(p) {
+    const logDesc = p.adopted
+      ? '该进程由外部启动，面板已接管；当前没有面板输出日志，重启后会由面板启动并记录'
+      : '程序标准输出 / 错误输出，每 2.5 秒自动刷新';
     const html =
       '<div class="modal-head">' +
-        '<div><h3 id="modal-title">项目日志 · ' + esc(p.name) + '</h3><p>程序标准输出 / 错误输出，每 2.5 秒自动刷新</p></div>' +
+        '<div><h3 id="modal-title">项目日志 · ' + esc(p.name) + '</h3><p>' + esc(logDesc) + '</p></div>' +
         '<button class="icon-btn" type="button" data-close-modal aria-label="关闭">' + icon('close') + '</button>' +
       '</div>' +
       '<div class="modal-body">' +

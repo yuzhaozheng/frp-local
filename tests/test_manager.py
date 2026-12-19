@@ -835,6 +835,99 @@ class FrpManagerTests(unittest.TestCase):
             mgr._supervisor_tick()
         self.assertEqual(calls, [plain_id, dep_id])
 
+    def test_project_adopts_matching_external_process(self):
+        import frp_panel.projects as projects_module
+
+        # WorkBuddy 使用 python.exe 配置启动，实际可能由 pythonw.exe 手动启动；
+        # 脚本路径一致时应识别为同一项目。
+        self.assertTrue(projects_module._command_matches_project(
+            {
+                "work_dir": r"E:\airuanjian\workbuddy2api-hub-v1.7.29\wb-proxy",
+                "command": r'"E:\airuanjian\workbuddy2api-hub-v1.7.29\wb-proxy\python\python.exe" "E:\airuanjian\workbuddy2api-hub-v1.7.29\wb-proxy\wb_proxy.py" --port 8788',
+            },
+            {
+                "name": "pythonw.exe",
+                "executable_path": r"E:\airuanjian\workbuddy2api-hub-v1.7.29\wb-proxy\python\pythonw.exe",
+                "command_line": r'"E:\airuanjian\workbuddy2api-hub-v1.7.29\wb-proxy\python\pythonw.exe"  "E:\airuanjian\workbuddy2api-hub-v1.7.29\wb-proxy\wb_proxy.py" --port 8788',
+            },
+        ))
+        # Docker 端口代理进程不能被误认成 start-xianyu.cmd 项目进程。
+        self.assertFalse(projects_module._command_matches_project(
+            {"work_dir": r"D:\project\vbcod\xianyu-auto-reply", "command": "start-xianyu.cmd"},
+            {
+                "name": "com.docker.backend.exe",
+                "executable_path": r"D:\Docker\resources\com.docker.backend.exe",
+                "command_line": r'"D:\Docker\resources\com.docker.backend.exe"',
+            },
+        ))
+
+        mgr = self.new_manager()
+        port = self._free_port()
+        args = [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"]
+        popen_kwargs = {
+            "cwd": str(self.base), "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        ext = subprocess.Popen(args, **popen_kwargs)
+
+        def cleanup_ext():
+            if ext.poll() is None:
+                try:
+                    ext.kill()
+                    ext.wait(timeout=2)
+                except Exception:
+                    pass
+
+        self.addCleanup(cleanup_ext)
+        deadline = time.time() + 4.0
+        while time.time() < deadline and not self._project_port_open(port):
+            time.sleep(0.05)
+        self.assertTrue(self._project_port_open(port))
+
+        command = self._http_server_command(port)
+        proc_info = {
+            "pid": ext.pid,
+            "name": Path(sys.executable).name,
+            "executable_path": sys.executable,
+            "command_line": subprocess.list2cmdline(args),
+        }
+
+        def fake_snapshot(force=False):
+            return {port: [dict(proc_info)]} if ext.poll() is None else {}
+
+        with mock.patch.object(mgr, "_project_process_snapshot", side_effect=fake_snapshot):
+            res = mgr.create_project({
+                "name": "adopted-app", "work_dir": str(self.base),
+                "command": command, "port": port,
+            })
+            self.assertTrue(res["ok"], res)
+            project_id = res["project"]["id"]
+
+            status = mgr.project_status(mgr._find_project(project_id))
+            self.assertTrue(status["managed"], status)
+            self.assertTrue(status["adopted"], status)
+            self.assertFalse(status["external"], status)
+            self.assertEqual(status["state"], "running")
+            self.assertEqual(status["pid"], ext.pid)
+
+            stopped = mgr.stop_project(project_id)
+            self.assertTrue(stopped["ok"], stopped)
+            self.assertTrue(stopped.get("adopted"))
+            ext.wait(timeout=4)
+            self.assertFalse(mgr.project_status(mgr._find_project(project_id))["active"])
+
+            started = mgr.start_project(project_id)
+            self.assertTrue(started["ok"], started)
+            managed = self._wait_project_port(mgr, project_id)
+            self.assertTrue(managed["managed"], managed)
+            self.assertFalse(managed["adopted"], managed)
+            self.assertEqual(managed["state"], "running")
+
+            self.assertTrue(mgr.stop_project(project_id)["ok"])
+            self.assertTrue(mgr.delete_project(project_id)["ok"])
+
     def test_project_autostart_supervisor(self):
         mgr = self.new_manager(frp_dir=self.only_fake_frp_dir())
         port = self._free_port()

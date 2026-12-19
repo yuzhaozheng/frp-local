@@ -99,6 +99,8 @@ class Manager(DockerMixin, ProjectMixin, ServerOpsMixin):
         self._project_popen: Dict[str, subprocess.Popen] = {}
         self._project_attempts: Dict[str, Tuple[float, int]] = {}
         self.suppress_project_auto: set = set()
+        self._project_process_cache: Dict[str, Any] = {"timestamp": 0.0, "data": {}}
+        self._project_process_lock = threading.Lock()
 
         self._cfg = self._load_config(frp_dir_override=frp_dir)
         self.settings: Dict[str, Any] = self._cfg["settings"]
