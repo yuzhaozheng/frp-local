@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import frp_manager as fm  # noqa: E402
+import frp_panel.docker_env as docker_env_module  # noqa: E402
+import frp_panel.server_ops as server_ops_module  # noqa: E402
 
 LEGACY_TOKEN = "test-token-0123456789abcdef"
 
@@ -779,7 +781,7 @@ class FrpManagerTests(unittest.TestCase):
 
         with mock.patch.object(mgr, "_probe_docker", side_effect=fake_probe), \
              mock.patch.object(mgr, "_launch_docker_desktop", side_effect=fake_launch), \
-             mock.patch.object(fm, "DOCKER_POLL_INTERVAL", 0.02):
+             mock.patch.object(docker_env_module, "DOCKER_POLL_INTERVAL", 0.02):
             res = mgr.create_project({
                 "name": "docker-app", "work_dir": str(self.base),
                 "command": self._http_server_command(port), "port": port,
@@ -963,7 +965,7 @@ class FrpManagerTests(unittest.TestCase):
             "SSHClient": lambda: self._fake_ssh_client(handler),
             "AutoAddPolicy": staticmethod(lambda: object()),
         })
-        with mock.patch.object(fm, "_paramiko", fake_paramiko):
+        with mock.patch.object(server_ops_module, "_paramiko", fake_paramiko):
             res = mgr.server_docker_logs("xianyu", 100)
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["lines"], ["line1", "line2", "line3"])
@@ -1066,7 +1068,7 @@ class FrpManagerTests(unittest.TestCase):
             "ssh_password": "pw-plain-test", "frps_service": "frps",
             "frps_config": "/opt/frp/frps.toml",
         }
-        with mock.patch.object(fm, "_paramiko", fake_paramiko):
+        with mock.patch.object(server_ops_module, "_paramiko", fake_paramiko):
             res = mgr.server_selftest(base_overrides)
             by_key = {c["key"]: c for c in res["checks"]}
             self.assertTrue(res["passed"], res["checks"])
