@@ -11,5 +11,5 @@ if errorlevel 1 (
   docker ps -a --format "table {{.Names}}	{{.Image}}	{{.Status}}	{{.Ports}}"
 )
 echo.
-echo 请把以上输出截图或复制发给 Claude。
+echo 请将以上输出复制保存，便于后续排查。
 pause

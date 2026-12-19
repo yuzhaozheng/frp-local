@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-cd /d "%~dp0"
+cd /d "%~dp0.."
 echo 正在启动 FRP 隧道台...（保持这个窗口打开；关闭窗口或按 Ctrl+C 退出面板，已启动的 frpc 不会被强制关闭）
 set "PY_CMD="
 where python >nul 2>nul
@@ -19,7 +19,7 @@ if not defined PY_CMD (
   for /d %%D in ("C:\Python3*") do if exist "%%~fD\python.exe" set "PY_CMD="%%~fD\python.exe""
 )
 if not defined PY_CMD goto nopython
-%PY_CMD% "%~dp0frp_manager.py"
+%PY_CMD% "%~dp0..\frp_manager.py"
 if errorlevel 1 pause
 exit /b 0
 

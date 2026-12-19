@@ -1673,7 +1673,7 @@
         '<div class="form-note">' +
           (app.paramiko
             ? 'paramiko 已安装，可通过 SSH 查看 frps 服务状态、journalctl 日志并重启 frps。'
-            : '尚未安装 paramiko，服务器状态与日志暂不可用。双击项目目录中的 install_deps.bat，或执行 pip install -r requirements.txt 后重启面板即可。') +
+            : '尚未安装 paramiko，服务器状态与日志暂不可用。双击 scripts/install_deps.bat，或执行 pip install -r requirements.txt 后重启面板即可。') +
         '</div>' +
         '<div class="form-grid">' +
           '<div class="field"><label for="s-ssh-host">SSH 地址</label>' +

@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-cd /d "%~dp0"
+cd /d "%~dp0.."
 echo 正在安装可选依赖 paramiko（用于 SSH 观测服务器）...
 where python >nul 2>nul
 if not errorlevel 1 goto use_python
