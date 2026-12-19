@@ -29,7 +29,7 @@ FRP 隧道台是一个轻量的本地 Web 管理面板：它扫描并纳管本�
 浏览器（http://127.0.0.1:18765）
         │  HTTP / JSON + 会话 Cookie（登录后）
         ▼
-frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
+frp_manager.py + frp_panel/  （根目录薄入口 + 核心包，监听 127.0.0.1:18765）
    ├── data/access_key.json     访问密钥的 PBKDF2 哈希 + 随机盐（不存明文）
    ├── data/config.json         面板设置 + 隧道定义
    ├── data/configs/<id>.toml   为每条隧道生成的 frpc 配置
@@ -70,12 +70,14 @@ frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
 
 ### 启动方式
 
+所有启动与维护脚本统一放在 `scripts/`；Python 入口仍为根目录的 `frp_manager.py`。
+
 | 文件 | 作用 | 说明 |
 | --- | --- | --- |
-| `启动面板.bat` | 前台启动（推荐首次使用） | 自动查找 Python：先 `python`，再 `py -3`，再 `%LOCALAPPDATA%\Programs\Python\Python3*`、`%ProgramFiles%\Python3*`、`C:\Python3*`；自动打开浏览器；**黑窗口要保持打开**，关闭窗口或 Ctrl+C 即退出面板（已启动的 frpc 不会被强制结束）；找不到 Python 会提示并暂停 |
-| `启动面板(隐藏).vbs` | 后台无窗口启动 | 用 `pythonw.exe` 或 `pyw.exe` 启动；找不到时弹出提示框 |
-| `打开面板.url` | 仅打开面板页面 | **不会启动服务**；面板未运行时打开会看到 `ERR_CONNECTION_REFUSED` |
-| `install_deps.bat` | 安装可选依赖 `paramiko` | 安装后重启面板，才能使用 SSH 服务器观测 |
+| `scripts/启动面板.bat` | 前台启动（推荐首次使用） | 自动查找 Python：先 `python`，再 `py -3`，再 `%LOCALAPPDATA%\Programs\Python\Python3*`、`%ProgramFiles%\Python3*`、`C:\Python3*`；自动打开浏览器；**黑窗口要保持打开**，关闭窗口或 Ctrl+C 即退出面板（已启动的 frpc 不会被强制结束）；找不到 Python 会提示并暂停 |
+| `scripts/启动面板(隐藏).vbs` | 后台无窗口启动 | 用 `pythonw.exe` 或 `pyw.exe` 启动；找不到时弹出提示框 |
+| `scripts/打开面板.url` | 仅打开面板页面 | **不会启动服务**；面板未运行时打开会看到 `ERR_CONNECTION_REFUSED` |
+| `scripts/install_deps.bat` | 安装可选依赖 `paramiko` | 安装后重启面板，才能使用 SSH 服务器观测 |
 
 启动成功的标志：控制台出现 `FRP 隧道台 已启动：http://127.0.0.1:18765/`，并且项目下生成 `data/` 目录（含 `data/manager.log`）。
 
@@ -135,7 +137,7 @@ frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
 
 ### 4. 服务器 frps 观测（SSH，可选）
 
-- 前置：本机安装 `paramiko`（`install_deps.bat`），在「设置 → 服务器 SSH 观测」填一次 SSH 密码（或私钥路径）。
+- 前置：本机安装 `paramiko`（`scripts/install_deps.bat`），在「设置 → 服务器 SSH 观测」填一次 SSH 密码（或私钥路径）。
 - 密码使用 Windows DPAPI 加密后保存为 `ssh_password_enc`，接口只返回 `ssh_password_set`，不回显明文；面板日志不记录凭据。
 - 展示内容：`systemctl show frps`（ActiveState、SubState、MainPID、启动时间、内存）、`ps`（运行时长、CPU）、`ss -lntp`（frps 监听端口）、`ss -tnp`（连接数）。
 - 日志：`journalctl -u frps --no-pager -n N -o short-iso`，支持按关键词/隧道名筛选。
@@ -257,30 +259,50 @@ frp_manager.py  （本机 Python 进程，监听 127.0.0.1:18765）
 
 ```text
 frp-manager/
-├─ frp_manager.py            # 后端 + 内置 HTTP 服务（仅标准库；SSH 可选依赖 paramiko）
+├─ frp_manager.py            # 薄入口：命令行启动 + 兼容导出
+├─ frp_panel/                # 核心 Python 包
+│  ├─ __init__.py            # 统一导出
+│  ├─ __main__.py            # 支持 python -m frp_panel
+│  ├─ constants.py           # 版本、路径、超时与访问控制常量
+│  ├─ utils.py               # 日志、DPAPI、进程、TCP 与原子写
+│  ├─ toml_codec.py          # TOML 容错解析与字符串转义
+│  ├─ models.py              # 设置、隧道与项目模型及校验
+│  ├─ auth.py                # 访问密钥、会话与登录限速
+│  ├─ docker_env.py          # 本机 Docker Desktop 前置启动
+│  ├─ manager.py             # 核心管理器：配置、隧道、守护与状态
+│  ├─ projects.py            # 本机项目生命周期管理
+│  ├─ server_ops.py          # SSH 观测、frps 操作、链路测通
+│  ├─ http_server.py         # 内置 HTTP 服务与 JSON API
+│  └─ cli.py                 # 命令行入口
 ├─ web/
 │  ├─ index.html             # 登录页 + 单页控制台
-│  ├─ style.css              # 补丁板式界面样式
-│  └─ app.js                 # 前端逻辑：登录态、轮询、CRUD 弹窗、日志、设置
-├─ 启动面板.bat               # 前台启动（自动查找 Python，自动打开浏览器）
-├─ 启动面板(隐藏).vbs         # 后台无窗口启动（pythonw / pyw）
-├─ 打开面板.url               # 仅打开 http://127.0.0.1:18765/（需面板已在运行）
-├─ install_deps.bat           # 安装 paramiko（可选）
-├─ requirements.txt           # paramiko>=3.4
-├─ data/                      # 运行时数据（已加入 .gitignore，不提交）
+│  ├─ style.css              # 界面样式
+│  └─ app.js                 # 前端逻辑
+├─ scripts/                  # Windows 启动与维护脚本
+│  ├─ 启动面板.bat            # 前台启动（自动查找 Python，自动打开浏览器）
+│  ├─ 启动面板(隐藏).vbs      # 后台无窗口启动（pythonw / pyw）
+│  ├─ 重启面板.bat            # 重启面板（本机辅助，不入库）
+│  ├─ 打开面板.url            # 仅打开 http://127.0.0.1:18765/
+│  ├─ install_deps.bat       # 安装 paramiko（可选）
+│  ├─ 检测本机服务.bat         # 检查本机服务端口与 Docker 容器
+│  ├─ push_github.bat        # GitHub 推送辅助（本机，不入库）
+│  └─ push_github.ps1        # GitHub 推送辅助（本机，不入库）
+├─ tests/
+│  ├─ test_manager.py        # 24 个单元 / API 集成测试
+│  └─ fake_frpc.c            # 测试用假 frpc（Linux 下用 gcc 编译）
+├─ data/                     # 运行时数据（已加入 .gitignore，不提交）
 │  ├─ access_key.json         # 访问密钥 PBKDF2 哈希 + 盐（不存明文）
 │  ├─ access_key_initial.txt  # 仅自动生成密钥时存在，修改密钥后删除
-│  ├─ config.json             # 面板设置 + 隧道定义（含 frps token、DPAPI 加密的 SSH 密码）
-│  ├─ projects.json           # 本机项目定义（启动命令 / 工作目录 / 端口）
+│  ├─ config.json             # 面板设置 + 隧道定义
+│  ├─ projects.json           # 本机项目定义（命令 / 目录 / 端口 / Docker 依赖）
 │  ├─ project_pids.json       # 面板启动的项目 PID（重启后接管）
 │  ├─ configs/<id>.toml       # 面板生成的 frpc 配置
 │  ├─ logs/<id>.log           # 每条隧道的 frpc 日志
 │  ├─ logs/projects/<id>.log  # 本机项目程序输出
 │  └─ manager.log             # 面板自身日志
-├─ tests/
-│  ├─ test_manager.py         # 22 个单元 / API 集成测试（含访问控制、链路测通、Docker 观测与本机项目管理）
-│  └─ fake_frpc.c             # 测试用假 frpc（Linux 下用 gcc 编译）
+├─ requirements.txt           # paramiko>=3.4
 ├─ .gitignore
+├─ .gitattributes
 └─ README.md
 ```
 
@@ -290,6 +312,9 @@ frp-manager/
 python frp_manager.py [--port 18765] [--host 127.0.0.1] [--frp-dir <frpc.exe 所在目录>]
                       [--data-dir <数据目录>] [--access-key <首次初始化访问密钥>]
                       [--no-browser] [--autostart] [--version]
+
+# 也可以直接运行包入口
+python -m frp_panel [同上参数]
 ```
 
 - 面板端口默认 18765，可在「设置 → 管理面板」修改，重启面板后生效。
@@ -313,9 +338,9 @@ python frp_manager.py [--port 18765] [--host 127.0.0.1] [--frp-dir <frpc.exe 所
 ## 十一、常见问题
 
 **浏览器显示 `ERR_CONNECTION_REFUSED` / 无法访问此网站？**
-面板后端没有运行。`打开面板.url` 只负责打开页面，不启动服务。先双击 `启动面板.bat`（或 `启动面板(隐藏).vbs`），保持黑窗口不关，再刷新 `http://127.0.0.1:18765/`。如果 `data/` 目录不存在，说明面板从未成功启动。
+面板后端没有运行。`scripts/打开面板.url` 只负责打开页面，不启动服务。先双击 `scripts/启动面板.bat`（或 `scripts/启动面板(隐藏).vbs`），保持黑窗口不关，再刷新 `http://127.0.0.1:18765/`。如果 `data/` 目录不存在，说明面板从未成功启动。
 
-**双击 `启动面板.bat` 闪退或提示未找到 Python？**
+**双击 `scripts/启动面板.bat` 闪退或提示未找到 Python？**
 脚本会自动依次尝试 `python`、`py -3`、`%LOCALAPPDATA%\Programs\Python\Python3*`、`%ProgramFiles%\Python3*`、`C:\Python3*`；找不到时会暂停并提示。也可以在 PowerShell 中执行 `cd <项目目录>; python frp_manager.py` 查看报错。
 
 **忘记访问密钥怎么办？**
@@ -337,7 +362,7 @@ HTTP 探测超时 1.6 秒、TCP 探测超时 1 秒。上游服务响应慢时会
 弹窗会带日志最后几行。常见原因：`remotePort`/域名被其他 frpc 占用、token 或 TLS 与服务器不一致、frpc 路径错误。
 
 **无法观测服务器（`no_paramiko` / `no_credentials`）？**
-先双击 `install_deps.bat` 安装 `paramiko` 并重启面板；再到「设置 → 服务器 SSH 观测」填 SSH 密码，保存后点服务器面板的刷新按钮。
+先双击 `scripts/install_deps.bat` 安装 `paramiko` 并重启面板；再到「设置 → 服务器 SSH 观测」填 SSH 密码，保存后点服务器面板的刷新按钮。
 
 **测通显示 Token 不一致 / TLS 未通过？**
 说明服务器 `frps.toml` 与本机「设置 → frpc 连接与认证」中的配置不同。按测通给出的提示把本机 `认证 Token`、`启用 TLS` 或 `frps bindPort` 改成与服务器一致后重新测通；如果测通用的是设置弹窗里尚未保存的值，记得点「保存设置」并重启运行中的隧道。
