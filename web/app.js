@@ -26,6 +26,7 @@
     eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
     eyeOff: '<path d="M9.9 4.24A9.1 9.1 0 0 1 12 4c6.5 0 10 8 10 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M6.61 6.61A18.4 18.4 0 0 0 2 12s3.5 8 10 8a9.7 9.7 0 0 0 5.39-1.61"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><path d="m2 2 20 20"/>',
     plug: '<path d="M9 2v6M15 2v6"/><path d="M6 8h12v3a6 6 0 0 1-6 6 6 6 0 0 1-6-6z"/><path d="M12 17v5"/>',
+    link: '<circle cx="5" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.5 6H15a4 4 0 0 1 4 4v5.5"/><path d="M16.5 18H9a4 4 0 0 1-4-4V8.5"/>',
     box: '<path d="M21 8l-9-5-9 5v8l9 5 9-5z"/><path d="M3 8l9 5 9-5"/><path d="M12 13v8"/>',
   };
 
@@ -81,7 +82,211 @@
     logTimer: null,
     serverLogKeyword: '',
     serverLogLines: 200,
+    view: 'tunnels',
+    searchQuery: '',
+    statusFilter: 'all',
   };
+
+  // ------------------------------------------------------------------
+  // 工作区切换：隧道链路 / 本机项目 / 服务器服务
+  // ------------------------------------------------------------------
+
+  const VIEWS = {
+    tunnels: {
+      title: '隧道链路',
+      desc: '本机服务穿过 frps 服务器，暴露为公网入口',
+      searchPlaceholder: '搜索隧道名称、端口或入口…',
+      actionLabel: '新增隧道',
+      unit: '条隧道',
+      itemSelector: '#tunnel-list .tunnel-row',
+    },
+    projects: {
+      title: '本机项目',
+      desc: '统一管理本机程序的启动、自启与运行日志',
+      searchPlaceholder: '搜索项目名称、命令、目录或端口…',
+      actionLabel: '新增项目',
+      unit: '个项目',
+      itemSelector: '#project-list .project-row',
+    },
+    server: {
+      title: '服务器服务',
+      desc: '交换服务器 frps 状态与服务器上的 Docker 容器',
+      searchPlaceholder: '搜索容器名称、镜像或端口…',
+      actionLabel: '刷新服务器',
+      unit: '个容器',
+      itemSelector: '#docker-body .docker-card',
+    },
+  };
+
+  function initialView() {
+    const hash = String(window.location.hash || '').replace(/^#/, '');
+    if (VIEWS[hash]) return hash;
+    try {
+      const saved = window.localStorage.getItem('frp-console-view');
+      if (VIEWS[saved]) return saved;
+    } catch (e) { /* 本地存储不可用时使用默认视图 */ }
+    return 'tunnels';
+  }
+
+  function switchView(view, opts) {
+    if (!VIEWS[view]) view = 'tunnels';
+    opts = opts || {};
+    state.view = view;
+    const meta = VIEWS[view];
+
+    $$('.nav-item[data-view]').forEach(function (item) {
+      const active = item.dataset.view === view;
+      item.classList.toggle('is-active', active);
+      if (active) item.setAttribute('aria-current', 'page');
+      else item.removeAttribute('aria-current');
+    });
+
+    $$('[data-view-panel]').forEach(function (panel) {
+      const active = panel.dataset.viewPanel === view;
+      panel.hidden = !active;
+      panel.classList.remove('is-active');
+      if (active) {
+        // 重新触发入场动画
+        void panel.offsetWidth;
+        panel.classList.add('is-active');
+      }
+    });
+
+    const eyebrow = $('#page-eyebrow');
+    if (eyebrow) eyebrow.textContent = meta.title;
+    const title = $('#page-title');
+    if (title) title.textContent = meta.title;
+    const desc = $('#page-desc');
+    if (desc) desc.textContent = meta.desc;
+    const search = $('#global-search');
+    if (search) search.placeholder = meta.searchPlaceholder;
+    const addBtn = $('#add-btn');
+    if (addBtn) {
+      addBtn.innerHTML = icon(view === 'server' ? 'refresh' : 'plus') + '<span>' + meta.actionLabel + '</span>';
+      addBtn.title = meta.actionLabel;
+    }
+
+    if (!opts.silent) {
+      try { window.localStorage.setItem('frp-console-view', view); } catch (e) { /* 忽略 */ }
+      try { window.history.replaceState(null, '', '#' + view); } catch (e) { /* 忽略 */ }
+      if (window.innerWidth <= 920) window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+    applyListFilter();
+  }
+
+  function setText(id, text) {
+    const el = $(id);
+    if (el) el.textContent = text;
+  }
+
+
+  function setNavMeta(view, countText, dotCls) {
+    setText('#nav-count-' + view, countText);
+    const dot = $('#nav-dot-' + view);
+    if (dot) dot.className = 't-dot ' + dotCls;
+  }
+
+  // 左侧导航的计数、状态点与副标题（总览信息只在这里出现一次）
+  function renderOverview() {
+    const d = state.data;
+    if (d && d.summary) {
+      const sm = d.summary;
+      const tunnels = d.tunnels || [];
+      const projects = d.projects || [];
+      const activeProjects = projects.filter(function (p) { return p.active; }).length;
+      const autostartProjects = projects.filter(function (p) { return p.auto_start; }).length;
+      const probeTotal = sm.total - (sm.public_warn || 0);
+      const hasWarnTunnel = tunnels.some(function (t) { return statusBits(t).warn; });
+      const hasWarnProject = projects.some(function (p) {
+        return p.state === 'starting' || p.state === 'external' || p.state === 'waiting';
+      });
+
+      setNavMeta('tunnels', sm.running + '/' + sm.total,
+        sm.total === 0 ? 'idle' : (hasWarnTunnel ? 'warn' : (sm.running > 0 ? 'ok' : 'idle')));
+      setText('#nav-desc-tunnels', sm.total
+        ? '本机 ' + sm.local_ok + '/' + sm.total + ' · 公网 ' +
+          (probeTotal > 0 ? sm.public_ok + '/' + probeTotal : '不可探测') +
+          (hasWarnTunnel ? ' · 需关注' : '')
+        : '本机服务 → 公网入口');
+
+      setNavMeta('projects', activeProjects + '/' + projects.length,
+        projects.length === 0 ? 'idle' : (hasWarnProject ? 'warn' : (activeProjects > 0 ? 'ok' : 'idle')));
+      setText('#nav-desc-projects', projects.length
+        ? activeProjects + ' 运行中 · ' + autostartProjects + ' 已自启' + (hasWarnProject ? ' · 需关注' : '')
+        : '程序启动 · 自启 · 日志');
+    }
+
+    const s = state.server;
+    if (s === undefined || s === null) {
+      setNavMeta('server', '–', 'idle');
+      setText('#nav-desc-server', '正在查询 frps 与容器…');
+    } else if (!s.ok) {
+      setNavMeta('server', '–', 'bad');
+      setText('#nav-desc-server', '服务器未连接 · 点击查看');
+    } else {
+      const docker = s.docker || {};
+      const total = docker.total != null ? docker.total : ((docker.containers || []).length);
+      const running = docker.running || 0;
+      setText('#nav-desc-server', (s.active ? 'frps 运行中' : 'frps 未运行') +
+        (s.connections != null ? ' · 连接 ' + s.connections : '') +
+        (docker.available ? ' · Docker 容器' : ''));
+      if (docker.available) {
+        setNavMeta('server', running + '/' + total,
+          !s.active ? 'bad' : (total > 0 && running < total ? 'warn' : 'ok'));
+      } else {
+        setNavMeta('server', s.active ? '在线' : '离线', s.active ? 'ok' : 'bad');
+      }
+    }
+  }
+
+  // 搜索 + 状态筛选（只作用于当前视图的清单）
+  function applyListFilter() {
+    const meta = VIEWS[state.view] || VIEWS.tunnels;
+    const items = $$(meta.itemSelector);
+    const query = state.searchQuery;
+    const filter = state.statusFilter;
+    let visible = 0;
+
+    items.forEach(function (item) {
+      let match = true;
+      if (filter === 'running') match = item.classList.contains('running') || item.classList.contains('ok');
+      else if (filter === 'warn') match = item.classList.contains('warn');
+      else if (filter === 'stopped') match = item.classList.contains('stopped') || item.classList.contains('idle');
+      if (match && query) {
+        match = item.textContent.toLowerCase().replace(/\s+/g, ' ').indexOf(query) !== -1;
+      }
+      if (match) {
+        item.removeAttribute('data-filter-hidden');
+        visible += 1;
+      } else {
+        item.setAttribute('data-filter-hidden', '1');
+      }
+    });
+
+    const unmanaged = $('.unmanaged-note');
+    if (unmanaged) {
+      if (query || filter !== 'all') unmanaged.setAttribute('data-filter-hidden', '1');
+      else unmanaged.removeAttribute('data-filter-hidden');
+    }
+
+    const filtering = !!query || filter !== 'all';
+    const empty = $('#filter-empty');
+    if (empty) empty.hidden = !(filtering && items.length > 0 && visible === 0);
+    setText('#filter-result', items.length
+      ? (filtering ? '显示 ' + visible + ' / ' + items.length + ' ' + meta.unit : '共 ' + items.length + ' ' + meta.unit)
+      : '');
+  }
+
+  function clearListFilter() {
+    state.searchQuery = '';
+    state.statusFilter = 'all';
+    const search = $('#global-search');
+    if (search) search.value = '';
+    $$('[data-status-filter]').forEach(function (btn) {
+      btn.classList.toggle('is-active', btn.dataset.statusFilter === 'all');
+    });
+    applyListFilter();
+  }
 
   // ------------------------------------------------------------------
   // 网络
@@ -323,11 +528,15 @@
       state.serverLoadedAt = Date.now();
       renderServer();
       renderDocker();
+      renderOverview();
+      applyListFilter();
     } catch (e) {
       if (!state.authenticated) return;
       state.server = { ok: false, code: 'network', message: e.message || '无法获取服务器状态' };
       renderServer();
       renderDocker();
+      renderOverview();
+      applyListFilter();
     } finally {
       state.serverLoading = false;
       if (btn) btn.classList.remove('spinning');
@@ -360,6 +569,8 @@
       renderServer();
       renderDocker();
     }
+    renderOverview();
+    applyListFilter();
   }
 
   function renderTicker() {
@@ -503,9 +714,11 @@
         '<h3>还没有隧道</h3>' +
         '<p>添加一条隧道，把本机端口映射到服务器公网入口。首次使用会自动从 frp 目录导入已有配置。</p>' +
         '<button class="btn primary" type="button" data-act="add-empty">' + icon('plus') + '新增第一条隧道</button></div>';
+      applyListFilter();
       return;
     }
     list.innerHTML = tunnels.map(tunnelRow).join('') + unmanagedNoteHtml();
+    applyListFilter();
   }
 
   function unmanagedNoteHtml() {
@@ -643,9 +856,11 @@
         '<h3>还没有本机项目</h3>' +
         '<p>登记本机程序或服务（启动命令、工作目录、端口），面板即可帮你启动、停止和查看日志。</p>' +
         '<button class="btn primary" type="button" data-pact="add-empty">' + icon('plus') + '新增第一个项目</button></div>';
+      applyListFilter();
       return;
     }
     list.innerHTML = projects.map(projectRow).join('');
+    applyListFilter();
   }
 
   async function startDocker() {
@@ -1922,6 +2137,56 @@
     const logoutBtn = $('#logout-btn');
     if (logoutBtn) logoutBtn.addEventListener('click', logout);
 
+    // 左侧工作区切换
+    $$('.nav-item[data-view]').forEach(function (item) {
+      item.addEventListener('click', function () { switchView(item.dataset.view); });
+    });
+    window.addEventListener('hashchange', function () {
+      const hash = String(window.location.hash || '').replace(/^#/, '');
+      if (VIEWS[hash] && hash !== state.view) switchView(hash, { silent: true });
+    });
+
+    // 搜索与状态筛选
+    const searchInput = $('#global-search');
+    if (searchInput) {
+      searchInput.addEventListener('input', function () {
+        state.searchQuery = searchInput.value.trim().toLowerCase();
+        applyListFilter();
+      });
+      searchInput.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') {
+          clearListFilter();
+          searchInput.blur();
+        }
+      });
+    }
+    $$('[data-status-filter]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        state.statusFilter = btn.dataset.statusFilter;
+        $$('[data-status-filter]').forEach(function (b) {
+          b.classList.toggle('is-active', b === btn);
+        });
+        applyListFilter();
+      });
+    });
+    const filterClear = $('#filter-clear');
+    if (filterClear) filterClear.addEventListener('click', clearListFilter);
+
+    // 快捷键：/ 聚焦搜索，Alt+1/2/3 切换工作区
+    document.addEventListener('keydown', function (e) {
+      if (!state.authenticated || state.modal) return;
+      const target = e.target;
+      const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
+      if (e.altKey && (e.key === '1' || e.key === '2' || e.key === '3')) {
+        e.preventDefault();
+        switchView(['tunnels', 'projects', 'server'][Number(e.key) - 1]);
+      } else if (e.key === '/' && !typing) {
+        e.preventDefault();
+        const input = $('#global-search');
+        if (input) input.focus();
+      }
+    });
+
     $('#refresh-btn').addEventListener('click', async function () {
       const btn = $('#refresh-btn');
       if (btn.disabled) return;
@@ -1932,7 +2197,11 @@
       btn.classList.remove('spinning');
       btn.disabled = false;
     });
-    $('#add-btn').addEventListener('click', function () { openTunnelModal(null); });
+    $('#add-btn').addEventListener('click', function () {
+      if (state.view === 'projects') openProjectModal(null);
+      else if (state.view === 'server') loadServer(true);
+      else openTunnelModal(null);
+    });
     const startDockerBtn = $('#start-docker-btn');
     if (startDockerBtn) startDockerBtn.addEventListener('click', startDocker);
     const addProjectBtn = $('#add-project-btn');
@@ -2050,6 +2319,7 @@
     $('#logout-btn').innerHTML = icon('logout');
     $('#login-toggle').innerHTML = icon('eye');
     bindEvents();
+    switchView(initialView(), { silent: true });
     startTimers();
     checkAuth();
   }

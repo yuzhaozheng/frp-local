@@ -3,166 +3,275 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>FRP 隧道台</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='10' fill='%2311242e'/%3E%3Cpath d='M14 18h20M14 30h20M24 18v12' stroke='%2364d0c5' stroke-width='3' stroke-linecap='round'/%3E%3Ccircle cx='14' cy='18' r='3' fill='%23fff'/%3E%3Ccircle cx='34' cy='30' r='3' fill='%23fff'/%3E%3C/svg%3E">
+<title>FRP 隧道台 · 项目控制台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='11' fill='%230b1220'/%3E%3Cpath d='M14 18h20M14 30h20M24 18v12' stroke='%232dd4bf' stroke-width='3' stroke-linecap='round'/%3E%3Ccircle cx='14' cy='18' r='3' fill='%23fff'/%3E%3Ccircle cx='34' cy='30' r='3' fill='%23fff'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+
+<!-- ================= 登录 ================= -->
 <div id="login-screen" class="login-screen" hidden>
-  <form id="login-form" class="login-card" autocomplete="off">
-    <div class="login-brand">
-      <svg class="brand-mark" viewBox="0 0 48 32" aria-hidden="true">
-        <rect x="1" y="4" width="14" height="24" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/>
-        <rect x="33" y="4" width="14" height="24" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/>
-        <circle cx="8" cy="11" r="2" fill="currentColor"/>
-        <circle cx="8" cy="21" r="2" fill="currentColor"/>
-        <circle cx="40" cy="11" r="2" fill="currentColor"/>
-        <circle cx="40" cy="21" r="2" fill="currentColor"/>
-        <path d="M15 11 C 21 11, 20 21, 33 21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-        <path d="M15 21 C 21 21, 20 11, 33 11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" opacity=".45" stroke-dasharray="2 3"/>
-      </svg>
-      <div class="brand-text">
-        <h1>FRP 隧道台</h1>
+  <div class="login-card">
+    <aside class="login-intro" aria-hidden="true">
+      <div class="login-brand">
+        <svg class="brand-mark" viewBox="0 0 48 32">
+          <rect x="1" y="4" width="14" height="24" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/>
+          <rect x="33" y="4" width="14" height="24" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/>
+          <circle cx="8" cy="11" r="2" fill="currentColor"/>
+          <circle cx="8" cy="21" r="2" fill="currentColor"/>
+          <circle cx="40" cy="11" r="2" fill="currentColor"/>
+          <circle cx="40" cy="21" r="2" fill="currentColor"/>
+          <path d="M15 11 C 21 11, 20 21, 33 21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          <path d="M15 21 C 21 21, 20 11, 33 11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" opacity=".45" stroke-dasharray="2 3"/>
+        </svg>
+        <div class="brand-text">
+          <h1>FRP 隧道台</h1>
+          <p>LOCAL PROJECT CONSOLE</p>
+        </div>
+      </div>
+      <p class="login-intro-title">本机项目、隧道链路<br>与服务器服务，一处管理。</p>
+      <ul class="login-features">
+        <li><span class="login-feature-dot"></span>隧道链路 · 本机端口到公网入口</li>
+        <li><span class="login-feature-dot"></span>本机项目 · 启动、自启与日志</li>
+        <li><span class="login-feature-dot"></span>服务器服务 · frps 与 Docker 容器</li>
+      </ul>
+    </aside>
+
+    <form id="login-form" class="login-form" autocomplete="off">
+      <div class="login-form-head">
+        <h2>欢迎回来</h2>
         <p>请输入访问密钥以继续</p>
       </div>
-    </div>
-    <label class="login-label" for="login-key">访问密钥</label>
-    <div class="login-input-row">
-      <input id="login-key" class="input mono" type="password" name="access-key" placeholder="输入访问密钥" autocomplete="current-password" required data-autofocus>
-      <button id="login-toggle" class="icon-btn" type="button" title="显示 / 隐藏密钥" aria-label="显示或隐藏访问密钥"></button>
-    </div>
-    <div class="form-error" id="login-error"></div>
-    <button class="btn accent login-submit" type="submit" id="login-submit">进入控制台</button>
-    <p class="login-foot">仅限授权访问 · 登录状态保持 7 天 · 密钥以 PBKDF2 哈希保存在本机</p>
-  </form>
+      <label class="login-label" for="login-key">访问密钥</label>
+      <div class="login-input-row">
+        <input id="login-key" class="input mono" type="password" name="access-key" placeholder="输入访问密钥" autocomplete="current-password" required data-autofocus>
+        <button id="login-toggle" class="icon-btn" type="button" title="显示 / 隐藏密钥" aria-label="显示或隐藏访问密钥"></button>
+      </div>
+      <div class="form-error" id="login-error"></div>
+      <button class="btn accent login-submit" type="submit" id="login-submit">进入控制台</button>
+      <p class="login-foot">仅限授权访问 · 登录状态保持 7 天<br>密钥以 PBKDF2 哈希保存在本机</p>
+    </form>
+  </div>
 </div>
 
-<div id="app-shell" hidden>
-<header class="topbar">
-  <div class="brand">
-    <svg class="brand-mark" viewBox="0 0 48 32" aria-hidden="true">
-      <rect x="1" y="4" width="14" height="24" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/>
-      <rect x="33" y="4" width="14" height="24" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/>
-      <circle cx="8" cy="11" r="2" fill="currentColor"/>
-      <circle cx="8" cy="21" r="2" fill="currentColor"/>
-      <circle cx="40" cy="11" r="2" fill="currentColor"/>
-      <circle cx="40" cy="21" r="2" fill="currentColor"/>
-      <path d="M15 11 C 21 11, 20 21, 33 21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-      <path d="M15 21 C 21 21, 20 11, 33 11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" opacity=".45" stroke-dasharray="2 3"/>
-    </svg>
-    <div class="brand-text">
-      <h1>FRP 隧道台</h1>
-      <p id="brand-sub">正在读取本机隧道…</p>
-    </div>
-  </div>
+<!-- ================= 控制台 ================= -->
+<div id="app-shell" class="app-shell" hidden>
 
-  <div class="ticker" id="ticker" aria-live="polite">
-    <div class="ticker-item"><span class="t-dot idle"></span><span class="t-label">进程</span><strong id="tick-process">–</strong></div>
-    <div class="ticker-item"><span class="t-dot idle"></span><span class="t-label">本机服务</span><strong id="tick-local">–</strong></div>
-    <div class="ticker-item"><span class="t-dot idle"></span><span class="t-label">公网入口</span><strong id="tick-public">–</strong></div>
-  </div>
+  <!-- 左侧：工作区导航 -->
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand-badge">
+        <svg class="brand-mark" viewBox="0 0 48 32" aria-hidden="true">
+          <rect x="1" y="4" width="14" height="24" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/>
+          <rect x="33" y="4" width="14" height="24" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/>
+          <circle cx="8" cy="11" r="2" fill="currentColor"/>
+          <circle cx="8" cy="21" r="2" fill="currentColor"/>
+          <circle cx="40" cy="11" r="2" fill="currentColor"/>
+          <circle cx="40" cy="21" r="2" fill="currentColor"/>
+          <path d="M15 11 C 21 11, 20 21, 33 21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          <path d="M15 21 C 21 21, 20 11, 33 11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" opacity=".45" stroke-dasharray="2 3"/>
+        </svg>
+      </span>
+      <div class="brand-text">
+        <h1>FRP 隧道台</h1>
+        <p id="brand-sub">正在读取本机隧道…</p>
+      </div>
+    </div>
 
-  <div class="topbar-actions">
-    <button id="autostart-chip" class="autostart-chip" type="button" title="登录 Windows 后的自启动设置">
-      <span class="chip-led"></span><span id="autostart-chip-text">开机自启</span>
-    </button>
-    <button id="refresh-btn" class="icon-btn on-dark" type="button" title="刷新状态" aria-label="刷新状态"></button>
-    <button id="logout-btn" class="icon-btn on-dark" type="button" title="退出登录" aria-label="退出登录"></button>
-    <button id="add-btn" class="btn accent" type="button"></button>
-  </div>
-</header>
+    <p class="nav-label">工作区</p>
+    <nav class="workspace-nav" aria-label="工作区切换">
+      <button class="nav-item is-active" type="button" data-view="tunnels" aria-current="page" title="隧道链路（Alt+1）">
+        <span class="nav-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.5 6H15a4 4 0 0 1 4 4v5.5"/><path d="M16.5 18H9a4 4 0 0 1-4-4V8.5" stroke-dasharray="2.5 3"/></svg>
+        </span>
+        <span class="nav-text">
+          <strong>隧道链路</strong>
+          <small id="nav-desc-tunnels">本机服务 → 公网入口</small>
+        </span>
+        <span class="nav-meta"><i class="t-dot idle" id="nav-dot-tunnels"></i><span class="nav-count" id="nav-count-tunnels">–</span></span>
+      </button>
 
-<main class="layout">
-  <div class="main-col">
-  <section class="panel tunnel-panel" aria-labelledby="tunnels-title">
-    <div class="panel-head">
-      <div class="panel-heading">
-        <h2 id="tunnels-title">隧道链路</h2>
-        <p>本机服务穿过 frps 服务器，暴露为公网入口</p>
-      </div>
-      <div class="bulk-actions" role="group" aria-label="批量操作">
-        <button class="btn ghost small" type="button" data-bulk="start">全部启动</button>
-        <button class="btn ghost small" type="button" data-bulk="restart">全部重启</button>
-        <button class="btn ghost small" type="button" data-bulk="stop">全部停止</button>
-      </div>
-    </div>
-    <div id="tunnel-list" class="tunnel-list" aria-live="polite">
-      <div class="loading-state">
-        <span class="spinner"></span>
-        <p>正在探测隧道状态…</p>
-      </div>
-    </div>
-    <div class="panel-foot">
-      <span class="legend"><i class="t-dot ok"></i>运行正常</span>
-      <span class="legend"><i class="t-dot warn"></i>进程在但链路异常</span>
-      <span class="legend"><i class="t-dot idle"></i>已停止</span>
-      <span class="legend-note">每 5 秒自动刷新本机状态</span>
-    </div>
-  </section>
+      <button class="nav-item" type="button" data-view="projects" title="本机项目（Alt+2）">
+        <span class="nav-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="m10 11-2 2 2 2M14 15h3"/></svg>
+        </span>
+        <span class="nav-text">
+          <strong>本机项目</strong>
+          <small id="nav-desc-projects">程序启动 · 自启 · 日志</small>
+        </span>
+        <span class="nav-meta"><i class="t-dot idle" id="nav-dot-projects"></i><span class="nav-count" id="nav-count-projects">–</span></span>
+      </button>
 
-  <section class="panel project-panel" id="project-panel" aria-labelledby="projects-title">
-    <div class="panel-head">
-      <div class="panel-heading">
-        <h2 id="projects-title">本机项目</h2>
-        <p id="project-sub">本机程序与服务的启动管理</p>
-      </div>
-      <div class="panel-actions">
-        <span id="project-docker-status" class="docker-status idle" title="本机 Docker Desktop 状态">Docker 检测中…</span>
-        <button id="start-docker-btn" class="btn ghost small" type="button" title="启动 Docker Desktop 并等待引擎就绪"></button>
-        <button id="add-project-btn" class="btn accent small" type="button"></button>
-      </div>
-    </div>
-    <div id="project-list" class="project-list" aria-live="polite">
-      <div class="loading-state small"><span class="spinner"></span><p>正在读取项目…</p></div>
-    </div>
-    <div class="panel-foot">
-      <span class="legend"><i class="t-dot ok"></i>运行中</span>
-      <span class="legend"><i class="t-dot warn"></i>启动中 / 外部占用 / 等待 Docker</span>
-      <span class="legend"><i class="t-dot idle"></i>已停止</span>
-      <span class="legend-note">程序输出写入 data/logs/projects</span>
-    </div>
-  </section>
+      <button class="nav-item" type="button" data-view="server" title="服务器服务（Alt+3）">
+        <span class="nav-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6"/></svg>
+        </span>
+        <span class="nav-text">
+          <strong>服务器服务</strong>
+          <small id="nav-desc-server">frps 状态 · Docker 容器</small>
+        </span>
+        <span class="nav-meta"><i class="t-dot idle" id="nav-dot-server"></i><span class="nav-count" id="nav-count-server">–</span></span>
+      </button>
+    </nav>
 
-  <section class="panel docker-panel" id="docker-panel" aria-labelledby="docker-title">
-    <div class="panel-head compact">
-      <div class="panel-heading">
-        <h2 id="docker-title">服务器服务</h2>
-        <p id="docker-sub">Docker 容器</p>
+    <div class="sidebar-health">
+      <p class="nav-label">链路健康</p>
+      <div class="ticker" id="ticker" aria-live="polite">
+        <div class="ticker-item"><span class="t-dot idle"></span><span class="t-label">隧道进程</span><strong id="tick-process">–</strong></div>
+        <div class="ticker-item"><span class="t-dot idle"></span><span class="t-label">本机服务</span><strong id="tick-local">–</strong></div>
+        <div class="ticker-item"><span class="t-dot idle"></span><span class="t-label">公网入口</span><strong id="tick-public">–</strong></div>
       </div>
-      <button id="docker-refresh-btn" class="icon-btn" type="button" title="刷新容器状态" aria-label="刷新容器状态"></button>
     </div>
-    <div id="docker-body" class="docker-body">
-      <div class="loading-state small"><span class="spinner"></span><p>正在查询 Docker 容器…</p></div>
+
+    <div class="sidebar-footer">
+      <button id="autostart-chip" class="autostart-chip" type="button" title="登录 Windows 后的自启动设置">
+        <span class="chip-led"></span><span id="autostart-chip-text">开机自启</span>
+      </button>
+      <button id="settings-btn" class="sidebar-action" type="button" title="面板与服务器设置">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3"/><path d="M1 14h6M9 8h6M17 16h6"/></svg>
+        <span>设置</span>
+      </button>
+      <div class="sidebar-user">
+        <span class="user-avatar" aria-hidden="true">本</span>
+        <span class="user-text"><strong>本机控制台</strong><small>已登录 · 状态保持 7 天</small></span>
+        <button id="logout-btn" class="icon-btn on-dark" type="button" title="退出登录" aria-label="退出登录"></button>
+      </div>
     </div>
-  </section>
-  </div>
-
-  <aside class="rail">
-    <section class="panel server-panel" id="server-panel" aria-labelledby="server-title">
-      <div class="panel-head compact">
-        <div class="panel-heading">
-          <h2 id="server-title">交换服务器</h2>
-          <p id="server-sub">frps 服务状态</p>
-        </div>
-        <button id="server-refresh-btn" class="icon-btn" type="button" title="刷新服务器状态" aria-label="刷新服务器状态"></button>
-      </div>
-      <div id="server-body" class="server-body">
-        <div class="loading-state small"><span class="spinner"></span><p>正在查询服务器…</p></div>
-      </div>
-    </section>
-
-    <section class="panel env-panel" aria-labelledby="env-title">
-      <div class="panel-head compact">
-        <div class="panel-heading">
-          <h2 id="env-title">运行环境</h2>
-        </div>
-        <button id="settings-btn" class="btn ghost small" type="button">设置</button>
-      </div>
-      <dl id="env-list" class="env-list"></dl>
-    </section>
   </aside>
 
-</main>
+  <!-- 右侧：工作区 -->
+  <div class="workspace">
+    <header class="topbar">
+      <div class="page-heading">
+        <p class="page-eyebrow">项目控制台 <span aria-hidden="true">/</span> <span id="page-eyebrow">隧道链路</span></p>
+        <h2 id="page-title">隧道链路</h2>
+        <p id="page-desc">本机服务穿过 frps 服务器，暴露为公网入口</p>
+      </div>
+
+      <div class="topbar-actions">
+        <label class="search-box">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>
+          <input id="global-search" type="search" placeholder="搜索隧道名称、端口或入口…" autocomplete="off" aria-label="搜索当前列表">
+          <kbd>/</kbd>
+        </label>
+        <button id="refresh-btn" class="icon-btn topbar-icon" type="button" title="刷新全部状态" aria-label="刷新全部状态"></button>
+        <button id="add-btn" class="btn accent" type="button"></button>
+      </div>
+    </header>
+
+    <main class="layout">
+
+      <!-- 状态筛选 -->
+      <div class="list-toolbar">
+        <div class="status-filter" role="group" aria-label="按状态筛选">
+          <button class="filter-btn is-active" type="button" data-status-filter="all">全部</button>
+          <button class="filter-btn" type="button" data-status-filter="running"><i class="t-dot ok"></i>运行中</button>
+          <button class="filter-btn" type="button" data-status-filter="warn"><i class="t-dot warn"></i>需关注</button>
+          <button class="filter-btn" type="button" data-status-filter="stopped"><i class="t-dot idle"></i>已停止</button>
+        </div>
+        <p class="toolbar-note"><span id="filter-result"></span><span class="live-note"><i class="live-dot"></i>每 5 秒自动刷新</span></p>
+      </div>
+
+      <div id="filter-empty" class="filter-empty" hidden>
+        <strong>没有符合条件的条目</strong>
+        <p>换个关键词，或清除当前状态筛选。</p>
+        <button class="btn ghost small" type="button" id="filter-clear">清除筛选</button>
+      </div>
+
+      <!-- 视图一：隧道链路 -->
+      <section class="panel tunnel-panel view-panel is-active" data-view-panel="tunnels" aria-labelledby="tunnels-title">
+        <div class="panel-head">
+          <div class="panel-heading">
+            <h3 id="tunnels-title">隧道清单</h3>
+            <p>本机服务 <span aria-hidden="true">→</span> frps 服务器 <span aria-hidden="true">→</span> 公网入口</p>
+          </div>
+          <div class="bulk-actions" role="group" aria-label="批量操作">
+            <button class="btn ghost small" type="button" data-bulk="start">全部启动</button>
+            <button class="btn ghost small" type="button" data-bulk="restart">全部重启</button>
+            <button class="btn ghost small" type="button" data-bulk="stop">全部停止</button>
+          </div>
+        </div>
+        <div id="tunnel-list" class="tunnel-list" aria-live="polite">
+          <div class="loading-state">
+            <span class="spinner"></span>
+            <p>正在探测隧道状态…</p>
+          </div>
+        </div>
+        <div class="panel-foot">
+          <span class="legend"><i class="t-dot ok"></i>运行正常</span>
+          <span class="legend"><i class="t-dot warn"></i>进程在但链路异常</span>
+          <span class="legend"><i class="t-dot idle"></i>已停止</span>
+          <span class="legend-note">链路两端状态分别探测，异常位置一目了然</span>
+        </div>
+      </section>
+
+      <!-- 视图二：本机项目 -->
+      <section class="panel project-panel view-panel" id="project-panel" data-view-panel="projects" aria-labelledby="projects-title" hidden>
+        <div class="panel-head">
+          <div class="panel-heading">
+            <h3 id="projects-title">项目清单</h3>
+            <p id="project-sub">本机程序与服务的启动管理</p>
+          </div>
+          <div class="panel-actions">
+            <span id="project-docker-status" class="docker-status idle" title="本机 Docker Desktop 状态">Docker 检测中…</span>
+            <button id="start-docker-btn" class="btn ghost small" type="button" title="启动 Docker Desktop 并等待引擎就绪"></button>
+            <button id="add-project-btn" class="btn accent small" type="button"></button>
+          </div>
+        </div>
+        <div id="project-list" class="project-list" aria-live="polite">
+          <div class="loading-state small"><span class="spinner"></span><p>正在读取项目…</p></div>
+        </div>
+        <div class="panel-foot">
+          <span class="legend"><i class="t-dot ok"></i>运行中</span>
+          <span class="legend"><i class="t-dot warn"></i>启动中 / 外部占用 / 等待 Docker</span>
+          <span class="legend"><i class="t-dot idle"></i>已停止</span>
+          <span class="legend-note">程序输出写入 data/logs/projects</span>
+        </div>
+      </section>
+
+      <!-- 视图三：服务器服务 -->
+      <div class="server-view view-panel" data-view-panel="server" hidden>
+        <section class="panel docker-panel" id="docker-panel" aria-labelledby="docker-title">
+          <div class="panel-head">
+            <div class="panel-heading">
+              <h3 id="docker-title">容器服务</h3>
+              <p id="docker-sub">Docker 容器</p>
+            </div>
+            <button id="docker-refresh-btn" class="icon-btn" type="button" title="刷新容器状态" aria-label="刷新容器状态"></button>
+          </div>
+          <div id="docker-body" class="docker-body">
+            <div class="loading-state small"><span class="spinner"></span><p>正在查询 Docker 容器…</p></div>
+          </div>
+        </section>
+
+        <aside class="rail">
+          <section class="panel server-panel" id="server-panel" aria-labelledby="server-title">
+            <div class="panel-head compact">
+              <div class="panel-heading">
+                <h3 id="server-title">交换服务器</h3>
+                <p id="server-sub">frps 服务状态</p>
+              </div>
+              <button id="server-refresh-btn" class="icon-btn" type="button" title="刷新服务器状态" aria-label="刷新服务器状态"></button>
+            </div>
+            <div id="server-body" class="server-body">
+              <div class="loading-state small"><span class="spinner"></span><p>正在查询服务器…</p></div>
+            </div>
+          </section>
+
+          <section class="panel env-panel" aria-labelledby="env-title">
+            <div class="panel-head compact">
+              <div class="panel-heading">
+                <h3 id="env-title">运行环境</h3>
+                <p>本机面板与 frpc 配置</p>
+              </div>
+            </div>
+            <dl id="env-list" class="env-list"></dl>
+          </section>
+        </aside>
+      </div>
+
+    </main>
+  </div>
 </div>
 
 <div id="modal-root"></div>
